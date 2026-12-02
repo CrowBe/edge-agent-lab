@@ -1,0 +1,1 @@
+Peak observed Iris Xe gt_act_freq_mhz under load: 1300 MHz

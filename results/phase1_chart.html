@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    font-family: var(--font-sans, system-ui, -apple-system, sans-serif);
+    color: var(--foreground, #e5e7eb);
+  }
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(310px, 1fr));
+    gap: 14px;
+  }
+  .panel {
+    background: var(--card, rgba(255,255,255,0.03));
+    border: 1px solid var(--border, rgba(255,255,255,0.12));
+    border-radius: var(--radius, 10px);
+    padding: 16px;
+  }
+  .panel-title {
+    font-size: 13px;
+    font-weight: 600;
+    margin: 0 0 4px 0;
+    color: var(--foreground, #f3f4f6);
+  }
+  .panel-sub {
+    font-size: 11px;
+    color: var(--muted-foreground, #9ca3af);
+    margin: 0 0 12px 0;
+  }
+  .bar-row {
+    display: grid;
+    grid-template-columns: 140px 1fr 62px;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 8px;
+    font-size: 11.5px;
+  }
+  .bar-row:last-child { margin-bottom: 0; }
+  .label {
+    color: var(--foreground, #e5e7eb);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .track {
+    height: 16px;
+    background: var(--secondary, rgba(255,255,255,0.08));
+    border-radius: 4px;
+    overflow: hidden;
+    position: relative;
+  }
+  .fill {
+    height: 100%;
+    border-radius: 4px;
+  }
+  .val {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 11px;
+    text-align: right;
+    color: var(--foreground, #e5e7eb);
+  }
+  .c1 { background: var(--chart-1, #38bdf8); }
+  .c2 { background: var(--chart-2, #34d399); }
+  .c3 { background: var(--chart-3, #fbbf24); }
+  .c4 { background: var(--chart-4, #f87171); }
+  .c5 { background: var(--chart-5, #a78bfa); }
+  .legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+    margin-top: 10px;
+    font-size: 11px;
+    color: var(--muted-foreground, #9ca3af);
+  }
+  .dot {
+    display: inline-block;
+    width: 8px;
+    height: 8px;
+    border-radius: 2px;
+    margin-right: 5px;
+    vertical-align: middle;
+  }
+  .kpis {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 10px;
+    margin-bottom: 14px;
+  }
+  @media (max-width: 560px) {
+    .kpis { grid-template-columns: repeat(2, 1fr); }
+  }
+  .kpi {
+    background: var(--card, rgba(255,255,255,0.03));
+    border: 1px solid var(--border, rgba(255,255,255,0.12));
+    border-radius: var(--radius, 10px);
+    padding: 12px 14px;
+  }
+  .kpi-num {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 18px;
+    font-weight: 700;
+    color: var(--foreground, #f9fafb);
+    line-height: 1.2;
+  }
+  .kpi-lbl {
+    font-size: 11px;
+    color: var(--muted-foreground, #9ca3af);
+    margin-top: 3px;
+  }
+</style>
+</head>
+<body>
+  <div class="kpis">
+    <div class="kpi">
+      <div class="kpi-num">25.0 t/s</div>
+      <div class="kpi-lbl">Peak Vulkan Decode (QAD-Q4_0)</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-num">607 t/s</div>
+      <div class="kpi-lbl">Peak Prefill pp512 (QAD-Q4_0)</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-num">1300 MHz</div>
+      <div class="kpi-lbl">Iris Xe 96EU Peak Clock</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-num">-11% to -14%</div>
+      <div class="kpi-lbl">28L DUS Decode Overhead</div>
+    </div>
+  </div>
+
+  <div class="grid">
+    <div class="panel">
+      <div class="panel-title">Decode Throughput (tok/s) — Cool Burst vs Sustained</div>
+      <div class="panel-sub">Vulkan iGPU (-ngl 99, FA=1, KV=q8_0) &amp; best CPU AVX2</div>
+
+      <div class="bar-row"><div class="label">24L QAD-Q4_0 (VK)</div><div class="track"><div class="fill c2" style="width:100%"></div></div><div class="val">25.0 t/s</div></div>
+      <div class="bar-row"><div class="label">24L Q4_K_M (CPU 4t)</div><div class="track"><div class="fill c5" style="width:93.7%"></div></div><div class="val">23.5 t/s</div></div>
+      <div class="bar-row"><div class="label">24L Q8_0 (VK cold)</div><div class="track"><div class="fill c1" style="width:73.7%"></div></div><div class="val">18.5 t/s</div></div>
+      <div class="bar-row"><div class="label">24L Q4_K_M (VK)</div><div class="track"><div class="fill c1" style="width:66.9%"></div></div><div class="val">16.8 t/s</div></div>
+      <div class="bar-row"><div class="label">28L Q8_0 (VK cold)</div><div class="track"><div class="fill c3" style="width:63.4%"></div></div><div class="val">15.9 t/s</div></div>
+      <div class="bar-row"><div class="label">24L Q8_0 (CPU 10t)</div><div class="track"><div class="fill c5" style="width:58.6%"></div></div><div class="val">14.7 t/s</div></div>
+      <div class="bar-row"><div class="label">28L Q4_K_M (VK)</div><div class="track"><div class="fill c3" style="width:57.1%"></div></div><div class="val">14.3 t/s</div></div>
+      <div class="bar-row"><div class="label">24L Q8_0 (VK warm)</div><div class="track"><div class="fill c1" style="width:45.5%"></div></div><div class="val">11.4 t/s</div></div>
+      <div class="bar-row"><div class="label">28L Q8_0 (VK warm)</div><div class="track"><div class="fill c3" style="width:40.5%"></div></div><div class="val">10.1 t/s</div></div>
+      <div class="bar-row"><div class="label">24L Q6_K (VK)</div><div class="track"><div class="fill c4" style="width:35.0%"></div></div><div class="val">8.8 t/s</div></div>
+
+      <div class="legend">
+        <span><span class="dot c2"></span>QAD-Q4_0 (Winner)</span>
+        <span><span class="dot c1"></span>24L Vulkan</span>
+        <span><span class="dot c3"></span>28L DUS Vulkan</span>
+        <span><span class="dot c5"></span>CPU AVX2</span>
+        <span><span class="dot c4"></span>Avoid (Q6_K)</span>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-title">4k Context Prefill TTFT (seconds — lower is better)</div>
+      <div class="panel-sub">pp4096 wall-clock time: Vulkan iGPU beats CPU AVX2 by 1.4x–2.25x</div>
+
+      <div class="bar-row"><div class="label">24L QAD-Q4_0 (VK)</div><div class="track"><div class="fill c2" style="width:25.9%"></div></div><div class="val">8.97 s</div></div>
+      <div class="bar-row"><div class="label">24L Q8_0 (VK)</div><div class="track"><div class="fill c1" style="width:44.6%"></div></div><div class="val">15.46 s</div></div>
+      <div class="bar-row"><div class="label">24L Q4_K_M (VK)</div><div class="track"><div class="fill c1" style="width:49.3%"></div></div><div class="val">17.11 s</div></div>
+      <div class="bar-row"><div class="label">28L Q4_K_M (VK)</div><div class="track"><div class="fill c3" style="width:54.1%"></div></div><div class="val">18.77 s</div></div>
+      <div class="bar-row"><div class="label">28L Q8_0 (VK)</div><div class="track"><div class="fill c3" style="width:58.5%"></div></div><div class="val">20.28 s</div></div>
+      <div class="bar-row"><div class="label">24L Q6_K (VK)</div><div class="track"><div class="fill c4" style="width:60.8%"></div></div><div class="val">21.07 s</div></div>
+      <div class="bar-row"><div class="label">24L Q4_K_M (CPU 6t)</div><div class="track"><div class="fill c5" style="width:69.3%"></div></div><div class="val">24.05 s</div></div>
+      <div class="bar-row"><div class="label">24L Q8_0 (CPU 6t)</div><div class="track"><div class="fill c5" style="width:100%"></div></div><div class="val">34.68 s</div></div>
+
+      <div class="panel-title" style="margin-top:16px">Long-Context Decode Stability (24L vs 28L, Vulkan)</div>
+      <div class="panel-sub">tg128 tok/s across context depth (d=0 → 4k → 16k)</div>
+      <div class="bar-row"><div class="label">24L Q8_0 (d=0→16k)</div><div class="track"><div class="fill c1" style="width:59.9%"></div></div><div class="val">11.4→11.9</div></div>
+      <div class="bar-row"><div class="label">24L Q4_K_M (d=4k→16k)</div><div class="track"><div class="fill c1" style="width:80.7%"></div></div><div class="val">19.8→16.0</div></div>
+      <div class="bar-row"><div class="label">28L Q4_K_M (d=0→16k)</div><div class="track"><div class="fill c3" style="width:55.4%"></div></div><div class="val">14.3→11.0</div></div>
+      <div class="bar-row"><div class="label">28L Q8_0 (d=0→16k)</div><div class="track"><div class="fill c3" style="width:42.1%"></div></div><div class="val">10.1→8.3</div></div>
+    </div>
+  </div>
+</body>
+</html>

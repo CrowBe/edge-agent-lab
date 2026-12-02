@@ -1,0 +1,15 @@
+# Large binaries, model weights, and engine builds
+engines/
+models/
+*.gguf
+*.safetensors
+*.bin
+*.pt
+
+# Python / env
+.venv/
+__pycache__/
+*.pyc
+.env
+.cache/
+*.log
