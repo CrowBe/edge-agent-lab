@@ -75,6 +75,21 @@ def load_pi_system_prompt(yaml_path: Path = DEFAULT_HARNESS_YAML) -> tuple[str, 
     return DEFAULT_SYSTEM_PROMPT, "builtin"
 
 
+def resolve_pi_system_prompt(
+    harness_yaml: Optional[Path], system_prompt_file: Optional[Path]
+) -> tuple[str, str]:
+    if system_prompt_file is not None:
+        path = system_prompt_file.expanduser()
+        return path.read_text(encoding="utf-8"), str(path)
+    if harness_yaml is not None:
+        path = harness_yaml.expanduser()
+        prompt, source = load_pi_system_prompt(path)
+        if source == "builtin":
+            raise ValueError(f"{path} must contain a string system_prompt")
+        return prompt, source
+    return load_pi_system_prompt()
+
+
 def http_get_json(url: str, timeout: float = 5.0) -> Optional[dict[str, Any]]:
     try:
         req = urllib.request.Request(url, headers={"Accept": "application/json"})
@@ -415,6 +430,7 @@ def run_gbench_smoke(
     eval_limit: Optional[int],
     thinking: bool,
     max_output_tokens: int,
+    golden: bool = True,
 ) -> dict[str, Any]:
     gbench_bin = shutil.which("gbench")
     if not gbench_bin:
@@ -434,13 +450,14 @@ def run_gbench_smoke(
         base_cmd.extend(["--tokenizer", tokenizer])
 
     # 1. Golden Set smoke test
-    golden_dir = results_dir / "golden_set"
-    g_cmd = base_cmd + ["--results-dir", str(golden_dir), "--golden-only"]
-    if thinking:
-        g_cmd.append("--eval-thinking")
-    if golden_tasks:
-        g_cmd.extend(["--golden-tasks", *golden_tasks])
-    steps.append({"name": "golden_set", "cmd": g_cmd, "dir": golden_dir})
+    if golden:
+        golden_dir = results_dir / "golden_set"
+        g_cmd = base_cmd + ["--results-dir", str(golden_dir), "--golden-only"]
+        if thinking:
+            g_cmd.append("--eval-thinking")
+        if golden_tasks:
+            g_cmd.extend(["--golden-tasks", *golden_tasks])
+        steps.append({"name": "golden_set", "cmd": g_cmd, "dir": golden_dir})
 
     # 2. Optional additional gbench suites (e.g. gorilla_apibench, t_eval)
     for suite in (eval_suites or []):
@@ -486,6 +503,13 @@ def run_gbench_smoke(
     return outputs
 
 
+def format_task_outcome(task: dict[str, Any]) -> str:
+    status = "PASS" if task["passed"] else ("HANG" if task["timed_out"] else "FAIL")
+    rescues = task.get("cortheon_rescues", 0)
+    extra = f" R={rescues}" if rescues > 0 else ""
+    return f"{status} ({task['tool_calls']}tc, {task['wall_s']:.1f}s{extra})"
+
+
 def render_markdown_report(runs: list[dict[str, Any]]) -> str:
     lines: list[str] = [
         "# Phase 2 Baseline Evaluation Report",
@@ -500,6 +524,12 @@ def render_markdown_report(runs: list[dict[str, Any]]) -> str:
     for run in runs:
         m = run["meta"]
         s = run["summary"]
+        if not s:
+            lines.append(
+                f"| `{m['label']}` | `{m['served_model']}` | `{m['mode']}` | `{m['thinking']}` "
+                "| — | — | — | — | — | — | — |"
+            )
+            continue
         lines.append(
             f"| `{m['label']}` | `{m['served_model']}` | `{m['mode']}` | `{m['thinking']}` "
             f"| **{s['tasks_passed']}/{s['tasks_total']} ({s['pass_rate_pct']:.1f}%)** "
@@ -516,7 +546,7 @@ def render_markdown_report(runs: list[dict[str, Any]]) -> str:
     for cat in cats:
         cells = []
         for r in runs:
-            c = r["summary"]["by_category"].get(cat, {})
+            c = r["summary"].get("by_category", {}).get(cat, {})
             cells.append(f"{c.get('passed', 0)}/{c.get('total', 0)} ({c.get('pass_rate_pct', 0.0):.0f}%)")
         lines.append(f"| `{cat}` | " + " | ".join(cells) + " |")
 
@@ -533,9 +563,7 @@ def render_markdown_report(runs: list[dict[str, Any]]) -> str:
             if tr is None:
                 cells.append("—")
             else:
-                status = "PASS" if tr["passed"] else ("HANG" if tr["timed_out"] else "FAIL")
-                extra = f" R={tr['cortheon_rescues']}" if tr.get("cortheon_rescues", 0) > 0 else ""
-                cells.append(f"{status} ({tr['tool_calls']}tc, {tr['wall_s']:.1f}s{extra})")
+                cells.append(format_task_outcome(tr))
         lines.append(f"| `{tid}` | `{cat}` | " + " | ".join(cells) + " |")
 
     return "\n".join(lines) + "\n"
@@ -548,6 +576,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--model", default=None, help="Model ID to request (auto-discovered if omitted)")
     parser.add_argument("--label", default=None, help="Run label for reports (default: <model>_<mode>)")
     parser.add_argument("--thinking", default="off", choices=["off", "minimal", "low", "medium", "high"], help="Explicit pi --thinking setting")
+    parser.add_argument("--harness-yaml", type=Path, help=f"Read system_prompt from this harness YAML (default: {DEFAULT_HARNESS_YAML})")
+    parser.add_argument("--system-prompt-file", type=Path, help="Read a plain-text system prompt, overriding --harness-yaml")
+    parser.add_argument("--skip-pi", action="store_true", help="Skip the pi tasks")
     parser.add_argument("--ctx-size", type=int, default=16384, help="Model context window declared to pi")
     parser.add_argument("--max-tokens", type=int, default=2048, help="Max output tokens declared to pi")
     parser.add_argument("--timeout", type=float, default=90.0, help="Per-task wall-clock timeout in seconds")
@@ -558,6 +589,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--compare", nargs="+", default=None, help="Combine multiple saved run JSON files into a comparison Markdown report")
     # Optional gbench smoke integration
     parser.add_argument("--gbench-smoke", action="store_true", help="Also run gbench --golden-only smoke check")
+    parser.add_argument("--no-gbench-golden", action="store_true", help="Omit the Golden Set when running --gbench-smoke with extra suites")
     parser.add_argument("--gbench-golden-tasks", nargs="*", default=None, help="Optional subset of gbench golden tasks")
     parser.add_argument("--gbench-evals", nargs="*", default=None, help="Optional extra gbench eval suites (e.g. gorilla_apibench)")
     parser.add_argument("--gbench-limit", type=int, default=None, help="Optional --eval-limit for gbench eval suites")
@@ -581,12 +613,14 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 0
 
     pi_bin = shutil.which("pi")
-    if not pi_bin:
+    if not args.skip_pi and not pi_bin:
         print("ERROR: `pi` CLI not found on PATH.", file=sys.stderr)
         return 1
 
     selected_tasks = TASKS
-    if args.tasks:
+    if args.skip_pi:
+        selected_tasks = []
+    elif args.tasks:
         needles = [x.lower() for x in args.tasks]
         selected_tasks = [t for t in TASKS if any(n in t.task_id.lower() or n == t.category.lower() for n in needles)]
         if not selected_tasks:
@@ -610,7 +644,11 @@ def main(argv: Optional[list[str]] = None) -> int:
             return 1
 
     label = args.label or f"{served_model}_{args.mode}"
-    system_prompt, prompt_source = load_pi_system_prompt()
+    try:
+        system_prompt, prompt_source = resolve_pi_system_prompt(args.harness_yaml, args.system_prompt_file)
+    except (OSError, ValueError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
 
     print(
         f"==> Phase 2 Eval Run: {label}\n"
@@ -629,52 +667,54 @@ def main(argv: Optional[list[str]] = None) -> int:
         )
 
     results: list[TaskResult] = []
-    with tempfile.TemporaryDirectory(prefix="pi_agent_cfg_") as cfg_dir:
-        agent_dir = Path(cfg_dir)
-        provider_name = f"edge-{args.mode}"
-        write_pi_agent_config(
-            agent_dir,
-            provider_name=provider_name,
-            endpoint=args.endpoint,
-            model_id=req_model_id,
-            context_window=args.ctx_size,
-            max_tokens=args.max_tokens,
-            reasoning=(args.thinking != "off"),
-        )
-        model_ref = f"{provider_name}/{req_model_id}"
-
-        for idx, task in enumerate(selected_tasks, start=1):
-            res = run_single_task(
-                task,
-                pi_bin=pi_bin,
-                agent_dir=agent_dir,
-                model_ref=model_ref,
-                thinking=args.thinking,
-                system_prompt=system_prompt,
-                timeout_s=args.timeout,
+    if not args.skip_pi:
+        with tempfile.TemporaryDirectory(prefix="pi_agent_cfg_") as cfg_dir:
+            agent_dir = Path(cfg_dir)
+            provider_name = f"edge-{args.mode}"
+            write_pi_agent_config(
+                agent_dir,
+                provider_name=provider_name,
                 endpoint=args.endpoint,
-                is_cortheon=is_cortheon,
+                model_id=req_model_id,
+                context_window=args.ctx_size,
+                max_tokens=args.max_tokens,
+                reasoning=(args.thinking != "off"),
             )
-            results.append(res)
-            tag = "PASS" if res.passed else ("HANG" if res.timed_out else "FAIL")
-            rescue_note = f" rescues={res.cortheon_rescues}" if is_cortheon else ""
-            print(
-                f"  [{idx:02d}/{len(selected_tasks):02d}] {tag:4s} {task.task_id:34s} "
-                f"turns={res.turns} tools={res.tool_calls}(err={res.tool_errors}) "
-                f"out={res.output_tokens}tok cache={res.cached_tokens} "
-                f"wall={res.wall_s:.2f}s{rescue_note} | {res.verify_detail[:80]}",
-                flush=True,
-            )
+            model_ref = f"{provider_name}/{req_model_id}"
+
+            for idx, task in enumerate(selected_tasks, start=1):
+                res = run_single_task(
+                    task,
+                    pi_bin=pi_bin,
+                    agent_dir=agent_dir,
+                    model_ref=model_ref,
+                    thinking=args.thinking,
+                    system_prompt=system_prompt,
+                    timeout_s=args.timeout,
+                    endpoint=args.endpoint,
+                    is_cortheon=is_cortheon,
+                )
+                results.append(res)
+                tag = "PASS" if res.passed else ("HANG" if res.timed_out else "FAIL")
+                rescue_note = f" rescues={res.cortheon_rescues}" if is_cortheon else ""
+                print(
+                    f"  [{idx:02d}/{len(selected_tasks):02d}] {tag:4s} {task.task_id:34s} "
+                    f"turns={res.turns} tools={res.tool_calls}(err={res.tool_errors}) "
+                    f"out={res.output_tokens}tok cache={res.cached_tokens} "
+                    f"wall={res.wall_s:.2f}s{rescue_note} | {res.verify_detail[:80]}",
+                    flush=True,
+                )
 
     summary = summarize_results(results)
-    print(
-        f"\n==> Summary [{label}]: "
-        f"Pass={summary['tasks_passed']}/{summary['tasks_total']} ({summary['pass_rate_pct']:.1f}%) | "
-        f"AvgTools={summary['avg_tool_calls']:.2f} | AvgOutTok={summary['avg_output_tokens']:.1f} | "
-        f"CacheHit={summary['cache_hit_pct']:.1f}% | AvgWall={summary['avg_wall_s']:.2f}s | "
-        f"Hang={summary['hang_rate_pct']:.1f}% | Rescue={summary['rescue_rate_pct']:.1f}% ({summary['total_rescues_triggered']})",
-        flush=True,
-    )
+    if summary:
+        print(
+            f"\n==> Summary [{label}]: "
+            f"Pass={summary['tasks_passed']}/{summary['tasks_total']} ({summary['pass_rate_pct']:.1f}%) | "
+            f"AvgTools={summary['avg_tool_calls']:.2f} | AvgOutTok={summary['avg_output_tokens']:.1f} | "
+            f"CacheHit={summary['cache_hit_pct']:.1f}% | AvgWall={summary['avg_wall_s']:.2f}s | "
+            f"Hang={summary['hang_rate_pct']:.1f}% | Rescue={summary['rescue_rate_pct']:.1f}% ({summary['total_rescues_triggered']})",
+            flush=True,
+        )
 
     gbench_out: Optional[dict[str, Any]] = None
     if args.gbench_smoke:
@@ -689,6 +729,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             eval_limit=args.gbench_limit,
             thinking=(args.thinking != "off"),
             max_output_tokens=args.max_tokens,
+            golden=not args.no_gbench_golden,
         )
 
     payload = {

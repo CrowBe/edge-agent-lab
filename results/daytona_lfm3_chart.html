@@ -1,0 +1,222 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>LFM3-1.7B-QAD-Q4_0: Daytona Linux EPYC vs Metabox Iris Xe</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    font-family: var(--font-sans, system-ui, -apple-system, sans-serif);
+    color: var(--foreground, #111);
+    line-height: 1.4;
+  }
+  .kpi-row {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 10px;
+    margin-bottom: 12px;
+  }
+  @media (max-width: 600px) {
+    .kpi-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  .kpi {
+    background: var(--card, rgba(128,128,128,0.06));
+    border: 1px solid var(--border, rgba(128,128,128,0.22));
+    border-radius: var(--radius, 10px);
+    padding: 12px 14px;
+  }
+  .kpi-label {
+    font-size: 11px;
+    color: var(--muted-foreground, #666);
+    margin-bottom: 4px;
+  }
+  .kpi-num {
+    font-family: var(--font-mono, monospace);
+    font-size: 20px;
+    font-weight: 700;
+    color: var(--foreground, #111);
+  }
+  .kpi-delta {
+    font-size: 11px;
+    color: var(--success, #16a34a);
+    margin-top: 2px;
+  }
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+  }
+  @media (max-width: 600px) {
+    .grid { grid-template-columns: 1fr; }
+  }
+  .panel {
+    background: var(--card, rgba(128,128,128,0.06));
+    border: 1px solid var(--border, rgba(128,128,128,0.22));
+    border-radius: var(--radius, 10px);
+    padding: 16px;
+  }
+  .panel.full { grid-column: 1 / -1; }
+  .panel-title {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--foreground, #111);
+    margin-bottom: 2px;
+  }
+  .panel-sub {
+    font-size: 11px;
+    color: var(--muted-foreground, #666);
+    margin-bottom: 12px;
+  }
+  .bar-row {
+    display: grid;
+    grid-template-columns: 138px 1fr 72px;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 9px;
+    font-size: 12px;
+  }
+  .bar-row:last-child { margin-bottom: 0; }
+  .bar-label {
+    font-family: var(--font-mono, monospace);
+    font-size: 11px;
+    color: var(--foreground, #111);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .bar-track {
+    height: 18px;
+    background: var(--secondary, rgba(128,128,128,0.14));
+    border-radius: 5px;
+    overflow: hidden;
+  }
+  .bar-fill {
+    height: 100%;
+    border-radius: 5px;
+  }
+  .bar-val {
+    font-family: var(--font-mono, monospace);
+    font-size: 11px;
+    font-weight: 600;
+    text-align: right;
+    color: var(--foreground, #111);
+  }
+  .c1 { background: var(--chart-1, #2563eb); }
+  .c2 { background: var(--chart-2, #0d9488); }
+  .c3 { background: var(--chart-3, #d97706); }
+  .c4 { background: var(--chart-4, #7c3aed); }
+</style>
+</head>
+<body>
+  <div class="kpi-row">
+    <div class="kpi">
+      <div class="kpi-label">Decode (t=16, d=0)</div>
+      <div class="kpi-num">149.1 t/s</div>
+      <div class="kpi-delta">6.5× vs Metabox (23.1)</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Decode @ 4k Depth</div>
+      <div class="kpi-num">98.5 t/s</div>
+      <div class="kpi-delta">7.2× vs Metabox (13.7)</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">gBench Golden Set</div>
+      <div class="kpi-num">30.1s</div>
+      <div class="kpi-delta">12/14 match (vs 66.4s local)</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Cold Boot + Model DL</div>
+      <div class="kpi-num">6.1s</div>
+      <div class="kpi-delta">100 parallel cap (~$0.53/hr)</div>
+    </div>
+  </div>
+
+  <div class="grid">
+    <div class="panel">
+      <div class="panel-title">Decode Throughput — tg128 @ d=0 (tok/s)</div>
+      <div class="panel-sub">LFM3-1.7B-QAD-Q4_0, FA=1, KV=q8_0</div>
+      <div class="bar-row">
+        <div class="bar-label">Daytona EPYC t=32</div>
+        <div class="bar-track"><div class="bar-fill c1" style="width:100%"></div></div>
+        <div class="bar-val">158.4 t/s</div>
+      </div>
+      <div class="bar-row">
+        <div class="bar-label">Daytona EPYC t=16</div>
+        <div class="bar-track"><div class="bar-fill c1" style="width:94.1%"></div></div>
+        <div class="bar-val">149.1 t/s</div>
+      </div>
+      <div class="bar-row">
+        <div class="bar-label">Daytona EPYC t=8</div>
+        <div class="bar-track"><div class="bar-fill c2" style="width:69.0%"></div></div>
+        <div class="bar-val">109.3 t/s</div>
+      </div>
+      <div class="bar-row">
+        <div class="bar-label">Daytona EPYC t=4</div>
+        <div class="bar-track"><div class="bar-fill c4" style="width:48.1%"></div></div>
+        <div class="bar-val">76.1 t/s</div>
+      </div>
+      <div class="bar-row">
+        <div class="bar-label">Metabox Iris Xe</div>
+        <div class="bar-track"><div class="bar-fill c3" style="width:14.6%"></div></div>
+        <div class="bar-val">23.1 t/s</div>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-title">Prefill Throughput — pp512 (tok/s)</div>
+      <div class="panel-sub">AVX-512 VNNI/BF16 scaling on AMD EPYC</div>
+      <div class="bar-row">
+        <div class="bar-label">Daytona EPYC t=32</div>
+        <div class="bar-track"><div class="bar-fill c1" style="width:100%"></div></div>
+        <div class="bar-val">1776 t/s</div>
+      </div>
+      <div class="bar-row">
+        <div class="bar-label">Daytona EPYC t=16</div>
+        <div class="bar-track"><div class="bar-fill c1" style="width:65.1%"></div></div>
+        <div class="bar-val">1156 t/s</div>
+      </div>
+      <div class="bar-row">
+        <div class="bar-label">Daytona EPYC t=8</div>
+        <div class="bar-track"><div class="bar-fill c2" style="width:35.8%"></div></div>
+        <div class="bar-val">636 t/s</div>
+      </div>
+      <div class="bar-row">
+        <div class="bar-label">Metabox Iris Xe</div>
+        <div class="bar-track"><div class="bar-fill c3" style="width:34.2%"></div></div>
+        <div class="bar-val">607 t/s</div>
+      </div>
+      <div class="bar-row">
+        <div class="bar-label">Daytona EPYC t=4</div>
+        <div class="bar-track"><div class="bar-fill c4" style="width:19.1%"></div></div>
+        <div class="bar-val">338 t/s</div>
+      </div>
+    </div>
+
+    <div class="panel full">
+      <div class="panel-title">4k Context Performance — Metabox Iris Xe vs Daytona EPYC (t=16)</div>
+      <div class="panel-sub">Direct apples-to-apples comparison on identical LFM3-1.7B-QAD-Q4_0 GGUF</div>
+      <div class="bar-row">
+        <div class="bar-label">pp4096 Daytona t16</div>
+        <div class="bar-track"><div class="bar-fill c1" style="width:100%"></div></div>
+        <div class="bar-val">634.4 t/s</div>
+      </div>
+      <div class="bar-row">
+        <div class="bar-label">pp4096 Metabox VK</div>
+        <div class="bar-track"><div class="bar-fill c3" style="width:72.0%"></div></div>
+        <div class="bar-val">456.6 t/s</div>
+      </div>
+      <div class="bar-row">
+        <div class="bar-label">tg128@4k Daytona</div>
+        <div class="bar-track"><div class="bar-fill c2" style="width:100%"></div></div>
+        <div class="bar-val">98.5 t/s</div>
+      </div>
+      <div class="bar-row">
+        <div class="bar-label">tg128@4k Metabox</div>
+        <div class="bar-track"><div class="bar-fill c3" style="width:13.9%"></div></div>
+        <div class="bar-val">13.7 t/s</div>
+      </div>
+    </div>
+  </div>
+</body>
+</html>
