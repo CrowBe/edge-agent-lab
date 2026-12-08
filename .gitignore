@@ -1,6 +1,7 @@
-# Large binaries, model weights, and engine builds
+# Large binaries, model weights, datasets, and engine builds
 engines/
 models/
+data/
 *.gguf
 *.safetensors
 *.bin

@@ -1,0 +1,89 @@
+# Expanded 10-box parallel LFM3-1.7B sweep on Daytona v2 (us-east-ash-1, 100-sandbox limit).
+# Measures two axes simultaneously across the 18-task pi suite + gBench Golden Set +
+# gorilla_apibench (50) + t_eval (50):
+#   1. Full thinking-budget curve on 24L QAD-Q4_0: off (0) -> 128 -> 256 -> 512 -> 1024
+#   2. Full quantization sweep at concise (256): QAD-Q4_0, Q4_K_M, Q5_K_M, Q6_K, Q8_0
+#   3. 28L DUS zero-shot concise (256) floor before Gate 1 SFT
+targets:
+  # --- Axis 1: Thinking budget curve (24L QAD-Q4_0) ---
+  - label: lfm3_24l_qad_q4_0_off
+    model: lfm3-24l-qad-q4_0
+    thinking: off
+    reasoning_budget: 0
+    pi_thinking: off
+    gbench_evals: [gorilla_apibench, t_eval]
+    gbench_limit: 50
+
+  - label: lfm3_24l_qad_q4_0_b128
+    model: lfm3-24l-qad-q4_0
+    thinking: concise
+    reasoning_budget: 128
+    pi_thinking: low
+    gbench_evals: [gorilla_apibench, t_eval]
+    gbench_limit: 50
+
+  - label: lfm3_24l_qad_q4_0_b256
+    model: lfm3-24l-qad-q4_0
+    thinking: concise
+    reasoning_budget: 256
+    pi_thinking: low
+    gbench_evals: [gorilla_apibench, t_eval]
+    gbench_limit: 50
+
+  - label: lfm3_24l_qad_q4_0_b512
+    model: lfm3-24l-qad-q4_0
+    thinking: concise
+    reasoning_budget: 512
+    pi_thinking: low
+    gbench_evals: [gorilla_apibench, t_eval]
+    gbench_limit: 50
+
+  - label: lfm3_24l_qad_q4_0_b1024
+    model: lfm3-24l-qad-q4_0
+    thinking: concise
+    reasoning_budget: 1024
+    pi_thinking: medium
+    gbench_evals: [gorilla_apibench, t_eval]
+    gbench_limit: 50
+
+  # --- Axis 2: Quantization sweep at concise (budget=256) ---
+  - label: lfm3_24l_q4_k_m_b256
+    model: lfm3-24l-q4_k_m
+    thinking: concise
+    reasoning_budget: 256
+    pi_thinking: low
+    gbench_evals: [gorilla_apibench, t_eval]
+    gbench_limit: 50
+
+  - label: lfm3_24l_q5_k_m_b256
+    model: https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF/resolve/main/LFM3-1.7B-Q5_K_M.gguf
+    thinking: concise
+    reasoning_budget: 256
+    pi_thinking: low
+    gbench_evals: [gorilla_apibench, t_eval]
+    gbench_limit: 50
+
+  - label: lfm3_24l_q6_k_b256
+    model: https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF/resolve/main/LFM3-1.7B-Q6_K.gguf
+    thinking: concise
+    reasoning_budget: 256
+    pi_thinking: low
+    gbench_evals: [gorilla_apibench, t_eval]
+    gbench_limit: 50
+
+  - label: lfm3_24l_q8_0_b256
+    model: lfm3-24l-q8_0
+    thinking: concise
+    reasoning_budget: 256
+    pi_thinking: low
+    gbench_evals: [gorilla_apibench, t_eval]
+    gbench_limit: 50
+
+  # --- Axis 3: 28L DUS zero-shot concise (budget=256) floor ---
+  - label: lfm3_28l_dus_qad_q4_0_b256
+    model: lfm3-28l-dus-qad-q4_0
+    thinking: concise
+    reasoning_budget: 256
+    pi_thinking: low
+    gbench_evals: [gorilla_apibench, t_eval]
+    gbench_limit: 50
