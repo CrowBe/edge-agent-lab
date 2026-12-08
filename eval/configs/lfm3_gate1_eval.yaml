@@ -1,0 +1,70 @@
+# Gate 1 SFT Evaluation Matrix — Head-to-Head on Daytona v2 (10 parallel sandboxes).
+# Downloads private HF GGUFs directly inside us-east-ash-1 via HF_TOKEN (~5s/box).
+# Compares:
+#   - Un-tuned baseline anchor (24L QAD-Q4_0 @ b128)
+#   - Candidate 1: 24L concise LoRA across Q4_0, Q4_K_M (b128 & b256), Q6_K, Q8_0
+#   - Candidate 2: 28L DUS concise LoRA across Q4_K_M and Q8_0
+#   - Candidate 3: 24L concise Full-Param BF16 across Q4_K_M and Q8_0
+targets:
+  - label: base_24l_qad_q4_0_b128
+    model: lfm3-24l-qad-q4_0
+    thinking: concise
+    reasoning_budget: 128
+    pi_thinking: low
+
+  # --- Candidate 1: 24L concise LoRA (multi-quant + b128 vs b256) ---
+  - label: sft_24l_lora_q4_0_b128
+    model: https://huggingface.co/CrowBe/LFM3-1.7B-pi-gate1-GGUF/resolve/main/LFM3-1.7B-24l-pi-sft-concise-lora/LFM3-1.7B-24l-pi-sft-concise-lora-Q4_0.gguf
+    thinking: concise
+    reasoning_budget: 128
+    pi_thinking: low
+
+  - label: sft_24l_lora_q4_k_m_b128
+    model: https://huggingface.co/CrowBe/LFM3-1.7B-pi-gate1-GGUF/resolve/main/LFM3-1.7B-24l-pi-sft-concise-lora/LFM3-1.7B-24l-pi-sft-concise-lora-Q4_K_M.gguf
+    thinking: concise
+    reasoning_budget: 128
+    pi_thinking: low
+
+  - label: sft_24l_lora_q4_k_m_b256
+    model: https://huggingface.co/CrowBe/LFM3-1.7B-pi-gate1-GGUF/resolve/main/LFM3-1.7B-24l-pi-sft-concise-lora/LFM3-1.7B-24l-pi-sft-concise-lora-Q4_K_M.gguf
+    thinking: concise
+    reasoning_budget: 256
+    pi_thinking: low
+
+  - label: sft_24l_lora_q6_k_b128
+    model: https://huggingface.co/CrowBe/LFM3-1.7B-pi-gate1-GGUF/resolve/main/LFM3-1.7B-24l-pi-sft-concise-lora/LFM3-1.7B-24l-pi-sft-concise-lora-Q6_K.gguf
+    thinking: concise
+    reasoning_budget: 128
+    pi_thinking: low
+
+  - label: sft_24l_lora_q8_0_b128
+    model: https://huggingface.co/CrowBe/LFM3-1.7B-pi-gate1-GGUF/resolve/main/LFM3-1.7B-24l-pi-sft-concise-lora/LFM3-1.7B-24l-pi-sft-concise-lora-Q8_0.gguf
+    thinking: concise
+    reasoning_budget: 128
+    pi_thinking: low
+
+  # --- Candidate 2: 28L DUS concise LoRA ---
+  - label: sft_28l_dus_lora_q4_k_m_b128
+    model: https://huggingface.co/CrowBe/LFM3-1.7B-pi-gate1-GGUF/resolve/main/LFM3-1.7B-28l-dus-pi-sft-concise-lora/LFM3-1.7B-28l-dus-pi-sft-concise-lora-Q4_K_M.gguf
+    thinking: concise
+    reasoning_budget: 128
+    pi_thinking: low
+
+  - label: sft_28l_dus_lora_q8_0_b128
+    model: https://huggingface.co/CrowBe/LFM3-1.7B-pi-gate1-GGUF/resolve/main/LFM3-1.7B-28l-dus-pi-sft-concise-lora/LFM3-1.7B-28l-dus-pi-sft-concise-lora-Q8_0.gguf
+    thinking: concise
+    reasoning_budget: 128
+    pi_thinking: low
+
+  # --- Candidate 3: 24L concise Full-Param BF16 ---
+  - label: sft_24l_full_q4_k_m_b128
+    model: https://huggingface.co/CrowBe/LFM3-1.7B-pi-gate1-GGUF/resolve/main/LFM3-1.7B-24l-pi-sft-concise-full/LFM3-1.7B-24l-pi-sft-concise-full-Q4_K_M.gguf
+    thinking: concise
+    reasoning_budget: 128
+    pi_thinking: low
+
+  - label: sft_24l_full_q8_0_b128
+    model: https://huggingface.co/CrowBe/LFM3-1.7B-pi-gate1-GGUF/resolve/main/LFM3-1.7B-24l-pi-sft-concise-full/LFM3-1.7B-24l-pi-sft-concise-full-Q8_0.gguf
+    thinking: concise
+    reasoning_budget: 128
+    pi_thinking: low
