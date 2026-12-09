@@ -38,6 +38,12 @@ from daytona.v2.errors import SandboxCreateConnectionError, SandboxCreateRequest
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from eval.process_guard import (
+    DEFAULT_WORKER_MEMORY_MB,
+    read_file_tail,
+    terminate_guarded_process,
+    wrap_systemd_scope,
+)
 from eval.run_eval import REPO_ROOT, TASKS, format_task_outcome, resolve_pi_system_prompt
 
 EVAL_PYTHON = REPO_ROOT / ".venv/bin/python"
@@ -349,7 +355,12 @@ def check_interrupt(stop: Event) -> None:
 
 
 def download_command(url: str, path: str) -> str:
-    return shlex.join(["curl", "-fLsS", "--retry", "3", "--connect-timeout", "15", "-o", path, "--", url])
+    argv = ["curl", "-fLsS", "--retry", "3", "--connect-timeout", "15"]
+    hf_token = os.environ.get("HF_TOKEN", "").strip()
+    if hf_token and urlsplit(url).hostname == "huggingface.co":
+        argv.extend(["-H", f"Authorization: Bearer {hf_token}"])
+    argv.extend(["-o", path, "--", url])
+    return shlex.join(argv)
 
 
 def run_remote(sandbox: Any, command: str, timeout: float) -> str:
@@ -431,10 +442,18 @@ def run_local_eval(
     argv: list[str], work_dir: Path, stop: Event, deadline: float, secrets: list[str]
 ) -> dict[str, Any]:
     env = {key: value for key, value in os.environ.items() if key != "DAYTONA_API_KEY"}
+    effective_argv, unit_name = wrap_systemd_scope(
+        argv,
+        label="worker",
+        memory_max_mb=DEFAULT_WORKER_MEMORY_MB,
+        tasks_max=256,
+        env=env,
+    )
     log = work_dir / "eval.log"
     with log.open("w", encoding="utf-8") as output:
         with subprocess.Popen(
-            argv, cwd=work_dir, env=env, stdout=output, stderr=subprocess.STDOUT,
+            effective_argv, cwd=work_dir, env=env, stdin=subprocess.DEVNULL,
+            stdout=output, stderr=subprocess.STDOUT,
             start_new_session=True,
         ) as process:
             try:
@@ -444,22 +463,12 @@ def run_local_eval(
                         raise TimeoutError("evaluation exceeded the signed preview lifetime")
                     stop.wait(0.25)
             finally:
-                if process.poll() is None:
-                    # pi/gBench share the evaluator's group, including on timeout or signal.
-                    try:
-                        os.killpg(process.pid, signal.SIGTERM)
-                    except ProcessLookupError:
-                        pass
-                    try:
-                        process.wait(timeout=2)
-                    except subprocess.TimeoutExpired:
-                        pass
-                    try:
-                        os.killpg(process.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
+                # Always sweep the entire process group and systemd scope, even
+                # when run_eval.py already exited, so orphaned grandchildren
+                # cannot outlive the worker and leak memory.
+                terminate_guarded_process(process, unit_name, grace_s=2.0)
             if process.returncode:
-                tail = redact(log.read_text(encoding="utf-8", errors="replace"), secrets)[-2400:]
+                tail = redact(read_file_tail(log, 65536), secrets)[-2400:]
                 raise RuntimeError(f"run_eval.py exited {process.returncode}\n{tail}")
     return json.loads((work_dir / "eval.json").read_text(encoding="utf-8"))
 
@@ -602,7 +611,7 @@ def run_target(
 ) -> dict[str, Any]:
     name = f"{SANDBOX_PREFIX}{uuid4().hex[:12]}-{re.sub(r'[^a-z0-9-]', '-', target.label.lower())[:36]}"
     target_data = asdict(target)
-    secrets = [os.environ.get("DAYTONA_API_KEY", "")]
+    secrets = [os.environ.get("DAYTONA_API_KEY", ""), os.environ.get("HF_TOKEN", "")]
     for key, url in (("model", target.model), ("release", args.llama_url)):
         if "://" in url and url != public_url(url):
             secrets.append(url)

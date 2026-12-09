@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import subprocess
 import tempfile
+import textwrap
 import unittest
 
 import numpy as np
@@ -22,11 +23,15 @@ from qualia.prepare_pi_dataset import (
     write_jsonl,
 )
 from qualia.train_grpo_pi import (
+    HELD_OUT_NEAR_DUPLICATES,
     RewardConfig,
     TrajectoryMetrics,
     compute_trajectory_reward,
     count_duplicate_tool_calls_from_pi_jsonl,
+    select_tasks,
 )
+from qualia.rft_tasks import RFT_TASKS
+from eval.tasks.suite import TASKS, setup_task_workspace, verify_task_workspace
 from qualia.train_sft_pi import (
     LFM3_LORA_TARGET_MODULES,
     main as sft_main,
@@ -282,7 +287,7 @@ class TestGrpoAndExport(unittest.TestCase):
             rc = grpo_main([
                 "--model", "LiquidAI/LFM3-1.7B",
                 "--output-dir", str(root / "grpo_out"),
-                "--tasks", "11", "15", "18",
+                "--tasks", "rft_11", "rft_15", "rft_18",
                 "--dry-run",
             ])
             self.assertEqual(rc, 0)
@@ -312,6 +317,96 @@ class TestGrpoAndExport(unittest.TestCase):
             self.assertIn("LFM3-test-Q8_0.gguf", proc.stdout)
             self.assertIn("LFM3-test-Q4_K_M.gguf", proc.stdout)
             self.assertIn("LFM3-test-Q4_0.gguf", proc.stdout)
+
+    def test_grpo_uses_training_bank_not_held_out_ids(self) -> None:
+        selected = select_tasks(None)
+        ids = [task.task_id for task in selected]
+        self.assertEqual(len(ids), len(set(ids)))
+        self.assertEqual(set(ids), {task.task_id for task in RFT_TASKS} - HELD_OUT_NEAR_DUPLICATES)
+        self.assertFalse(set(ids) & {task.task_id for task in TASKS})
+        with self.assertRaisesRegex(ValueError, "No tasks matched"):
+            select_tasks(["11_fix_cache_lru"])
+        for task_id in HELD_OUT_NEAR_DUPLICATES:
+            with self.assertRaisesRegex(ValueError, "No tasks matched"):
+                select_tasks([task_id])
+
+    def test_grpo_training_is_blocked_before_creating_output(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            output = Path(td) / "grpo_out"
+            with self.assertRaisesRegex(RuntimeError, "rewards currently come from independent"):
+                grpo_main(["--model", "LiquidAI/LFM3-1.7B", "--output-dir", str(output)])
+            self.assertFalse(output.exists())
+
+    def test_pilot_task_verifiers_reject_starters_and_accept_solutions(self) -> None:
+        solutions = {
+            "rft_03_ring_buffer": (
+                "src/ring.py",
+                """
+                from collections import deque
+
+                class RingBuffer:
+                    def __init__(self, capacity):
+                        if capacity <= 0:
+                            raise ValueError("capacity must be positive")
+                        self.items = deque(maxlen=capacity)
+
+                    def push(self, item):
+                        self.items.append(item)
+
+                    def pop(self):
+                        return self.items.popleft()
+
+                    def to_list(self):
+                        return list(self.items)
+
+                    def __len__(self):
+                        return len(self.items)
+                """,
+            ),
+            "rft_22_rle_codec": (
+                "src/rle.py",
+                r"""
+                from itertools import groupby
+
+                def encode(s):
+                    out = []
+                    for char, group in groupby(s):
+                        count = sum(1 for _ in group)
+                        out.append((str(count) if count > 1 else "") +
+                                   ("\\" if char.isdigit() or char == "\\" else "") + char)
+                    return "".join(out)
+
+                def decode(s):
+                    out = []
+                    i = 0
+                    while i < len(s):
+                        start = i
+                        while i < len(s) and s[i].isdigit():
+                            i += 1
+                        count = int(s[start:i]) if i > start else 1
+                        if i == len(s):
+                            raise ValueError("missing character")
+                        if s[i] == "\\":
+                            i += 1
+                            if i == len(s):
+                                raise ValueError("incomplete escape")
+                        out.append(s[i] * count)
+                        i += 1
+                    return "".join(out)
+                """,
+            ),
+        }
+        tasks = {task.task_id: task for task in select_tasks(None)}
+        for task_id, (path, solution) in solutions.items():
+            with self.subTest(task=task_id), tempfile.TemporaryDirectory() as td:
+                workspace = Path(td)
+                task = tasks[task_id]
+                setup_task_workspace(task, workspace)
+                passed, detail = verify_task_workspace(task, workspace)
+                self.assertFalse(passed, detail)
+                (workspace / path).write_text(textwrap.dedent(solution), encoding="utf-8")
+                passed, detail = verify_task_workspace(task, workspace)
+                self.assertTrue(passed, detail)
 
 
 if __name__ == "__main__":

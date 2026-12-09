@@ -204,8 +204,8 @@ class CommandTests(unittest.TestCase):
                     with (
                         patch.object(run_eval, "http_get_json", return_value={"data": [{"id": "test"}]}),
                         patch.object(run_eval.shutil, "which", side_effect=lambda name: "gbench" if name == "gbench" else None),
-                        patch.object(run_eval.subprocess, "run", return_value=SimpleNamespace(
-                            returncode=0, stdout="", stderr="",
+                        patch.object(run_eval, "run_guarded", return_value=SimpleNamespace(
+                            returncode=0, stdout="", stderr="", timed_out=False, oom_killed=False,
                         )) as process,
                         redirect_stdout(io.StringIO()),
                     ):

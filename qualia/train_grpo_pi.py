@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
-"""Gate 2 GRPO RL training for LiquidAI/LFM3-1.7B inside unmodified `pi`.
+"""Experimental Gate 2 GRPO utilities for LiquidAI/LFM3-1.7B and `pi`.
 
-Runs TRL `AsyncGRPOTrainer` (falling back to `GRPOTrainer` if installed TRL
-does not expose `AsyncGRPOTrainer`) against a vLLM server serving the Gate 1
-SFT winner, executing real multi-turn `pi` (`read`, `bash`, `edit`, `write`)
-tool trajectories in isolated workspaces and scoring them with independent
-verifiers + balanced anti-death-spiral reward shaping:
+Training is disabled: the prototype scores a separate pi rollout instead of
+the completion being optimized. It must not be used for on-policy GRPO until
+the sampled trajectories, rewards, and policy updates are correctly connected.
+The task selection and reward utilities remain available for preparation.
 
 - `+1.00`: independent workspace verifier passes
 - `-0.02`: per redundant tool call (repeated identical call or tool error), capped at `-0.30`
@@ -37,10 +36,15 @@ if str(REPO_ROOT) not in sys.path:
 
 from eval.process_guard import DEFAULT_PI_MEMORY_MB, run_guarded
 from eval.run_eval import parse_pi_jsonl, resolve_pi_system_prompt, write_pi_agent_config
-from eval.tasks.suite import EvalTask, TASKS, setup_task_workspace, verify_task_workspace
+from eval.tasks.suite import EvalTask, setup_task_workspace, verify_task_workspace
+from qualia.rft_tasks import RFT_TASKS
 from qualia.train_sft_pi import LFM3_LORA_TARGET_MODULES
 
 THINK_BLOCK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL)
+HELD_OUT_NEAR_DUPLICATES = frozenset({
+    "rft_25_rename_symbol_3files",
+    "rft_26_cli_reverse_unique",
+})
 
 
 @dataclass(frozen=True)
@@ -176,11 +180,12 @@ def compute_trajectory_reward(metrics: TrajectoryMetrics, cfg: RewardConfig) -> 
 
 
 def select_tasks(task_filters: list[str] | None) -> list[EvalTask]:
+    eligible = [task for task in RFT_TASKS if task.task_id not in HELD_OUT_NEAR_DUPLICATES]
     if not task_filters:
-        return list(TASKS)
+        return eligible
     needles = [f.lower() for f in task_filters]
     selected = [
-        t for t in TASKS if any(n in t.task_id.lower() or n == t.category.lower() for n in needles)
+        t for t in eligible if any(n in t.task_id.lower() or n == t.category.lower() for n in needles)
     ]
     if not selected:
         raise ValueError(f"No tasks matched {task_filters}")
@@ -282,6 +287,17 @@ def run_pi_rollout(
 
 
 def run_grpo_training(args: argparse.Namespace) -> None:
+    raise RuntimeError(
+        "GRPO training is disabled: rewards currently come from independent pi rollouts, "
+        "not the sampled completions being optimized. Implement and validate on-policy "
+        "trajectory collection and policy synchronization before training."
+    )
+
+
+def _unsafe_grpo_prototype(args: argparse.Namespace) -> None:
+    """Unusable prototype retained as reference; do not call for training."""
+    raise RuntimeError("The GRPO prototype assigns rewards to unrelated completions and is disabled.")
+
     import torch
     import trl
     from datasets import Dataset
@@ -421,7 +437,7 @@ def run_grpo_training(args: argparse.Namespace) -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--model", required=True, help="Gate 1 SFT winner (local HF dir or HF repo ID)")
+    parser.add_argument("--model", required=True, help="Base model (local HF dir or HF repo ID)")
     parser.add_argument("--output-dir", type=Path, required=True, help="Output directory for GRPO checkpoints")
     parser.add_argument("--thinking-mode", choices=["off", "concise"], default="concise")
     parser.add_argument("--max-think-chars", type=int, default=1024, help="Concise <think> budget (~256 tokens)")
@@ -430,7 +446,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--lora-r", type=int, default=32)
     parser.add_argument("--lora-alpha", type=int, default=64)
     parser.add_argument("--lora-target-modules", nargs="+", default=LFM3_LORA_TARGET_MODULES)
-    parser.add_argument("--tasks", nargs="*", default=None, help="Optional subset of eval/tasks IDs or categories")
+    parser.add_argument("--tasks", nargs="*", default=None, help="Optional subset of RFT task IDs or categories")
     parser.add_argument("--dataset-repeats", type=int, default=4, help="Number of passes over task bank per epoch")
     parser.add_argument("--harness-yaml", type=Path, default=None, help="Optional pi.yaml system prompt override")
     parser.add_argument("--vllm-endpoint", default=None, help="OpenAI-compatible vLLM endpoint for multi-turn pi rollouts")
@@ -461,6 +477,7 @@ def main(argv: list[str] | None = None) -> int:
             json.dumps(
                 {
                     "dry_run": True,
+                    "training_available": False,
                     "model": args.model,
                     "output_dir": str(args.output_dir.expanduser().resolve()),
                     "thinking_mode": args.thinking_mode,

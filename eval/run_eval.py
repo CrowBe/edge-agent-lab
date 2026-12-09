@@ -33,6 +33,11 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from eval.process_guard import (
+    DEFAULT_GBENCH_MEMORY_MB,
+    DEFAULT_PI_MEMORY_MB,
+    run_guarded,
+)
 from eval.tasks.suite import EvalTask, TASKS, setup_task_workspace, verify_task_workspace
 
 DEFAULT_HARNESS_YAML = Path.home() / "Development" / "harness-tuning" / "configs" / "harnesses" / "pi.yaml"
@@ -274,7 +279,10 @@ def run_single_task(
         if isinstance(snap, dict):
             before_rescues = int(snap.get("counters", {}).get("rescues_triggered", 0) or 0)
 
-    with tempfile.TemporaryDirectory(prefix=f"pi_eval_{task.task_id}_") as td:
+    with (
+        tempfile.TemporaryDirectory(prefix=f"pi_eval_{task.task_id}_") as td,
+        tempfile.TemporaryDirectory(prefix=f"pi_tmp_{task.task_id}_") as task_tmp,
+    ):
         ws = Path(td)
         setup_task_workspace(task, ws)
 
@@ -305,27 +313,22 @@ def run_single_task(
         ]
 
         t0 = time.perf_counter()
-        timed_out = False
-        exit_code = -1
-        stdout_text = ""
-        stderr_text = ""
-        try:
-            proc = subprocess.run(
-                cmd,
-                cwd=ws,
-                capture_output=True,
-                text=True,
-                timeout=timeout_s,
-                env={**os.environ, "PI_OFFLINE": "1"},
-            )
-            exit_code = proc.returncode
-            stdout_text = proc.stdout or ""
-            stderr_text = proc.stderr or ""
-        except subprocess.TimeoutExpired as exc:
-            timed_out = True
-            stdout_text = exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
-            stderr_text = exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+        proc = run_guarded(
+            cmd,
+            cwd=ws,
+            timeout=timeout_s,
+            env={**os.environ, "PI_OFFLINE": "1", "TMPDIR": task_tmp},
+            label=f"pi-{task.task_id}",
+            memory_max_mb=DEFAULT_PI_MEMORY_MB,
+            tasks_max=128,
+            max_output_bytes=16 * 1024 * 1024,
+        )
         wall_s = time.perf_counter() - t0
+        timed_out = proc.timed_out
+        oom_killed = proc.oom_killed
+        exit_code = -1 if timed_out else proc.returncode
+        stdout_text = proc.stdout
+        stderr_text = proc.stderr
 
         parsed = parse_pi_jsonl(stdout_text)
         passed, verify_detail = verify_task_workspace(task, ws)
@@ -352,7 +355,7 @@ def run_single_task(
         cached_tokens=parsed["cached_tokens"],
         output_tokens=parsed["output_tokens"],
         reasoning_tokens=parsed["reasoning_tokens"],
-        stop_reason="timeout" if timed_out else parsed["stop_reason"],
+        stop_reason="timeout" if timed_out else ("oom_killed" if oom_killed else parsed["stop_reason"]),
         cortheon_rescues=max(0, after_rescues - before_rescues),
         final_response_preview=parsed["final_response_preview"],
         stderr_tail=stderr_text.strip()[-300:],
@@ -481,7 +484,14 @@ def run_gbench_smoke(
     for step in steps:
         print(f"\n[gbench:{step['name']}] Running: {' '.join(step['cmd'])}", flush=True)
         t0 = time.perf_counter()
-        proc = subprocess.run(step["cmd"], capture_output=True, text=True)
+        proc = run_guarded(
+            step["cmd"],
+            timeout=1800,
+            label=f"gbench-{step['name']}",
+            memory_max_mb=DEFAULT_GBENCH_MEMORY_MB,
+            tasks_max=128,
+            max_output_bytes=16 * 1024 * 1024,
+        )
         dt = round(time.perf_counter() - t0, 2)
         parsed_files: dict[str, Any] = {}
         if step["dir"].exists():

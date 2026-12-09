@@ -9,8 +9,10 @@ data/
 
 # Python / env
 .venv/
+.venv-fireworks/
 __pycache__/
 *.pyc
 .env
 .cache/
 *.log
+fireworks_runs/

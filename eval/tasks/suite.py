@@ -19,6 +19,12 @@ import subprocess
 import sys
 from typing import Callable, Optional
 
+from eval.process_guard import (
+    DEFAULT_FSIZE_MB,
+    DEFAULT_VERIFY_MEMORY_MB,
+    run_guarded,
+)
+
 
 @dataclass(frozen=True)
 class EvalTask:
@@ -759,14 +765,28 @@ def verify_task_workspace(task: EvalTask, workspace: Path) -> tuple[bool, str]:
             return False, f"{rel_path} mismatch: got {actual!r}, expected {expected!r}"
 
     if task.verify_cmd:
-        proc = subprocess.run(
+        proc = run_guarded(
             task.verify_cmd,
             shell=True,
             cwd=workspace,
-            capture_output=True,
-            text=True,
             timeout=30,
+            label=f"verify-{task.task_id}",
+            memory_max_mb=DEFAULT_VERIFY_MEMORY_MB,
+            tasks_max=64,
+            rlimit_as_mb=DEFAULT_VERIFY_MEMORY_MB,
+            rlimit_fsize_mb=DEFAULT_FSIZE_MB,
+            max_output_bytes=2 * 1024 * 1024,
         )
+        if proc.timed_out:
+            tail = (proc.stderr or proc.stdout or "").strip()[-400:]
+            return False, f"verify_cmd timed out after 30s{': ' + tail if tail else ''}"
+        if proc.oom_killed:
+            tail = (proc.stderr or proc.stdout or "").strip()[-400:]
+            return (
+                False,
+                f"verify_cmd killed by memory limit ({DEFAULT_VERIFY_MEMORY_MB} MiB)"
+                f"{': ' + tail if tail else ''}",
+            )
         if proc.returncode != 0:
             tail = (proc.stderr or proc.stdout or "").strip()[-400:]
             return False, f"verify_cmd exited {proc.returncode}: {tail}"
