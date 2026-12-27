@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  unit-tests:
+    name: Unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install test dependencies
+        run: python -m pip install daytona httpx pyyaml numpy safetensors pytest
+
+      - name: Run unit tests
+        env:
+          PYTHONPATH: ${{ github.workspace }}
+        run: |
+          python -m pytest \
+            eval/test_daytona_matrix.py \
+            eval/test_process_guard.py \
+            qualia/test_qualia_pipeline.py \
+            --deselect qualia/test_qualia_pipeline.py::TestPreparePiDataset::test_prepare_both_modes_from_pi_v3_and_openai_traces
+
+  lint:
+    name: Syntax and lint
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Compile Python sources
+        run: python -m compileall -q eval fireworks_lab qualia runtime scripts
+
+      - name: Ruff syntax and undefined-name checks
+        run: |
+          python -m pip install ruff
+          ruff check --select E9,F63,F7,F82 eval fireworks_lab qualia runtime scripts
+
+      - name: Bash syntax check
+        run: bash -n scripts/*.sh runtime/*.sh qualia/*.sh
