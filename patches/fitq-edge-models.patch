@@ -1,0 +1,1592 @@
+diff --git i/fitq/convert/families/lfm3.py w/fitq/convert/families/lfm3.py
+new file mode 100644
+index 0000000..dfa0c3d
+--- /dev/null
++++ w/fitq/convert/families/lfm3.py
+@@ -0,0 +1,286 @@
++# SPDX-License-Identifier: Apache-2.0
++# Copyright 2026 Morrowmake
++"""LiquidAI LFM3 (``code_path = 'lfm3'``) streaming adapter.
++
++Self-contained PyTorch implementation matching ``LiquidAI/LFM3-1.7B`` (``modeling_lfm3.py``)
++with zero ``trust_remote_code`` requirement:
++  * Hybrid layers: ``conv`` (width-7 gated causal depthwise ``Lfm3ShortConv``),
++    ``sliding_attention`` (windowed GQA with QK RMSNorm + per-head sigmoid output ``gate_proj``),
++    and ``full_attention`` (global GQA with zero-tail ``partial_rotary_factor`` RoPE + QK RMSNorm
++    + per-head sigmoid output ``gate_proj``).
++  * Sandwich RMSNorm (``operator_norm`` / ``post_operator_norm``, ``ffn_norm`` / ``post_ffn_norm``)
++    and ``model.embedding_norm.weight`` final RMSNorm with tied embeddings.
++"""
++from __future__ import annotations
++
++import json
++import types
++
++import torch
++import torch.nn as nn
++import torch.nn.functional as F
++
++from fitq.convert.families.base import FamilyAdapter
++from fitq.convert.families.registry import register_family
++
++
++class Lfm3RMSNorm(nn.Module):
++    def __init__(self, hidden_size: int, eps: float = 1e-5):
++        super().__init__()
++        self.weight = nn.Parameter(torch.ones(hidden_size))
++        self.variance_epsilon = float(eps)
++
++    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
++        input_dtype = hidden_states.dtype
++        h = hidden_states.to(torch.float32)
++        variance = h.pow(2).mean(-1, keepdim=True)
++        h = h * torch.rsqrt(variance + self.variance_epsilon)
++        return self.weight * h.to(input_dtype)
++
++
++def _rotate_half(x: torch.Tensor) -> torch.Tensor:
++    half = x.shape[-1] // 2
++    return torch.cat((-x[..., half:], x[..., :half]), dim=-1)
++
++
++def _apply_rotary_pos_emb(
++    q: torch.Tensor, k: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
++) -> tuple[torch.Tensor, torch.Tensor]:
++    cos_f = cos.unsqueeze(1).float()
++    sin_f = sin.unsqueeze(1).float()
++    qf, kf = q.float(), k.float()
++    q_embed = (qf * cos_f) + (_rotate_half(qf) * sin_f)
++    k_embed = (kf * cos_f) + (_rotate_half(kf) * sin_f)
++    return q_embed.to(q.dtype), k_embed.to(k.dtype)
++
++
++class Lfm3RotaryEmbedding(nn.Module):
++    """Per-layer-type RoPE matching LFM3's zero-tail partial rotation layout."""
++
++    def __init__(self, tc):
++        super().__init__()
++        head_dim = int(getattr(tc, "head_dim", None) or (int(tc.hidden_size) // int(tc.num_attention_heads)))
++        rope_params_map = getattr(tc, "rope_parameters", None) or {}
++        layer_types = list(getattr(tc, "layer_types", []))
++        attn_types = sorted(t for t in set(layer_types) if t in ("full_attention", "sliding_attention"))
++        if not attn_types:
++            attn_types = ["full_attention"]
++        self.layer_types = attn_types
++        for lt in attn_types:
++            rp = rope_params_map.get(lt, {}) if isinstance(rope_params_map, dict) else {}
++            base = float(rp.get("rope_theta", getattr(tc, "rope_theta", 10000.0)))
++            partial = float(rp.get("partial_rotary_factor", 1.0))
++            rope_angles = int(partial * head_dim) // 2
++            inv_freq = 1.0 / (base ** (torch.arange(0, 2 * rope_angles, 2, dtype=torch.float32) / float(head_dim)))
++            if head_dim // 2 > rope_angles:
++                inv_freq = torch.cat((inv_freq, torch.zeros(head_dim // 2 - rope_angles, dtype=torch.float32)))
++            self.register_buffer(f"{lt}_inv_freq", inv_freq, persistent=False)
++
++    @torch.no_grad()
++    def forward(self, position_ids: torch.Tensor, layer_type: str, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
++        inv_freq = getattr(self, f"{layer_type}_inv_freq")
++        freqs = position_ids[..., None].float() * inv_freq.to(device=position_ids.device, dtype=torch.float32)
++        emb = torch.cat((freqs, freqs), dim=-1)
++        return emb.cos().to(dtype=dtype), emb.sin().to(dtype=dtype)
++
++
++class Lfm3Attention(nn.Module):
++    def __init__(self, tc, layer_idx: int):
++        super().__init__()
++        self.layer_idx = layer_idx
++        self.num_heads = int(tc.num_attention_heads)
++        self.num_kv_heads = int(tc.num_key_value_heads)
++        self.head_dim = int(getattr(tc, "head_dim", None) or (int(tc.hidden_size) // self.num_heads))
++        self.num_kv_groups = self.num_heads // self.num_kv_heads
++        self.scaling = self.head_dim ** -0.5
++        eps = float(getattr(tc, "norm_eps", 1e-5))
++        d = int(tc.hidden_size)
++
++        self.q_proj = nn.Linear(d, self.num_heads * self.head_dim, bias=False)
++        self.k_proj = nn.Linear(d, self.num_kv_heads * self.head_dim, bias=False)
++        self.v_proj = nn.Linear(d, self.num_kv_heads * self.head_dim, bias=False)
++        self.o_proj = nn.Linear(self.num_heads * self.head_dim, d, bias=False)
++        self.q_norm = Lfm3RMSNorm(self.head_dim, eps=eps)
++        self.k_norm = Lfm3RMSNorm(self.head_dim, eps=eps)
++        self.gate_proj = nn.Linear(d, self.num_heads, bias=False)
++
++    def forward(
++        self,
++        hidden_states: torch.Tensor,
++        position_embeddings: tuple[torch.Tensor, torch.Tensor],
++        attention_mask: torch.Tensor | None = None,
++    ) -> torch.Tensor:
++        bsz, seqlen, _ = hidden_states.shape
++        q = self.q_norm(self.q_proj(hidden_states).view(bsz, seqlen, self.num_heads, self.head_dim)).transpose(1, 2)
++        k = self.k_norm(self.k_proj(hidden_states).view(bsz, seqlen, self.num_kv_heads, self.head_dim)).transpose(1, 2)
++        v = self.v_proj(hidden_states).view(bsz, seqlen, self.num_kv_heads, self.head_dim).transpose(1, 2)
++
++        cos, sin = position_embeddings
++        q, k = _apply_rotary_pos_emb(q, k, cos, sin)
++
++        if self.num_kv_groups > 1:
++            k = k[:, :, None, :, :].expand(bsz, self.num_kv_heads, self.num_kv_groups, seqlen, self.head_dim).reshape(
++                bsz, self.num_heads, seqlen, self.head_dim
++            )
++            v = v[:, :, None, :, :].expand(bsz, self.num_kv_heads, self.num_kv_groups, seqlen, self.head_dim).reshape(
++                bsz, self.num_heads, seqlen, self.head_dim
++            )
++
++        out = (
++            F.scaled_dot_product_attention(q, k, v, is_causal=True, scale=self.scaling)
++            if attention_mask is None
++            else F.scaled_dot_product_attention(q, k, v, attn_mask=attention_mask, scale=self.scaling)
++        )
++        attn_output = out.transpose(1, 2)
++        gate = torch.sigmoid(self.gate_proj(hidden_states)).unsqueeze(-1)
++        attn_output = (attn_output * gate).reshape(bsz, seqlen, -1).contiguous()
++        return self.o_proj(attn_output)
++
++
++class Lfm3ShortConv(nn.Module):
++    def __init__(self, tc, layer_idx: int):
++        super().__init__()
++        self.layer_idx = layer_idx
++        self.conv_kernel_size = int(getattr(tc, "conv_L_cache", 7))
++        self.bias = bool(getattr(tc, "conv_bias", False))
++        d = int(tc.hidden_size)
++
++        self.conv = nn.Conv1d(
++            in_channels=d,
++            out_channels=d,
++            kernel_size=self.conv_kernel_size,
++            groups=d,
++            bias=self.bias,
++            padding=self.conv_kernel_size - 1,
++        )
++        self.in_proj = nn.Linear(d, 3 * d, bias=self.bias)
++        self.out_proj = nn.Linear(d, d, bias=self.bias)
++
++    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
++        seqlen = hidden_states.shape[1]
++        bcx = self.in_proj(hidden_states).transpose(-1, -2)
++        b_gate, c_gate, x = bcx.chunk(3, dim=-2)
++        bx = b_gate * x
++        conv_out = self.conv(bx.to(self.conv.weight.dtype))[..., :seqlen].to(bx.dtype)
++        y = (c_gate * conv_out).transpose(-1, -2).contiguous()
++        return self.out_proj(y)
++
++
++class Lfm3MLP(nn.Module):
++    def __init__(self, tc):
++        super().__init__()
++        d = int(tc.hidden_size)
++        inter = int(tc.intermediate_size)
++        self.w1 = nn.Linear(d, inter, bias=False)
++        self.w3 = nn.Linear(d, inter, bias=False)
++        self.w2 = nn.Linear(inter, d, bias=False)
++
++    def forward(self, x: torch.Tensor) -> torch.Tensor:
++        return self.w2(F.silu(self.w1(x)) * self.w3(x))
++
++
++class Lfm3DecoderLayer(nn.Module):
++    def __init__(self, tc, layer_idx: int):
++        super().__init__()
++        lt = tc.layer_types[layer_idx]
++        self.is_attention_layer = lt in ("full_attention", "sliding_attention")
++        self.use_sandwich_norm = bool(getattr(tc, "use_sandwich_norm", True))
++        d = int(tc.hidden_size)
++        eps = float(getattr(tc, "norm_eps", 1e-5))
++
++        if self.is_attention_layer:
++            self.self_attn = Lfm3Attention(tc, layer_idx)
++        else:
++            self.conv = Lfm3ShortConv(tc, layer_idx)
++        self.feed_forward = Lfm3MLP(tc)
++        self.operator_norm = Lfm3RMSNorm(d, eps=eps)
++        self.ffn_norm = Lfm3RMSNorm(d, eps=eps)
++        if self.use_sandwich_norm:
++            self.post_operator_norm = Lfm3RMSNorm(d, eps=eps)
++            self.post_ffn_norm = Lfm3RMSNorm(d, eps=eps)
++
++    def forward(
++        self,
++        hidden_states: torch.Tensor,
++        position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
++        attention_mask: torch.Tensor | None = None,
++    ) -> torch.Tensor:
++        residual = hidden_states
++        if self.is_attention_layer:
++            h = self.self_attn(
++                self.operator_norm(hidden_states),
++                position_embeddings=position_embeddings,
++                attention_mask=attention_mask,
++            )
++        else:
++            h = self.conv(self.operator_norm(hidden_states))
++        if self.use_sandwich_norm:
++            h = self.post_operator_norm(h)
++        hidden_states = h + residual
++
++        ffn_out = self.feed_forward(self.ffn_norm(hidden_states))
++        if self.use_sandwich_norm:
++            ffn_out = self.post_ffn_norm(ffn_out)
++        return hidden_states + ffn_out
++
++
++@register_family("lfm3")
++class Lfm3Arch(FamilyAdapter):
++    """LiquidAI LFM3 streaming adapter (one decoder layer at a time, zero trust_remote_code)."""
++
++    CODE_PATH = "lfm3"
++
++    def _load_config(self):
++        cfg_raw = json.loads((self.path / "config.json").read_text(encoding="utf-8"))
++        return cfg_raw, cfg_raw.get("model_type"), types.SimpleNamespace(**cfg_raw)
++
++    def _import_transformers_module(self):
++        return None
++
++    def _resolve_classes(self) -> None:
++        self.Layer, self.Norm, self.Rot = Lfm3DecoderLayer, Lfm3RMSNorm, Lfm3RotaryEmbedding
++
++    def _configure_text_config(self) -> None:
++        pass
++
++    def _load_ends(self) -> None:
++        self.embed_w = self.ck.get(self.st.embedding_name).to(self.dev, self.dtype)
++        eps = float(getattr(self.tc, "norm_eps", 1e-5))
++        norm = Lfm3RMSNorm(self.D, eps=eps).to(self.dev, self.dtype)
++        norm.weight.data = self.ck.get(self.st.final_norm_name).to(self.dev, self.dtype)
++        self.norm = norm.eval().requires_grad_(False)
++
++    def _init_rotary(self) -> None:
++        self.rotary = Lfm3RotaryEmbedding(self.tc).to(self.dev)
++
++    @property
++    def layer_types(self) -> list[str]:
++        return list(self.tc.layer_types)
++
++    def new_layer(self, l: int) -> nn.Module:
++        return Lfm3DecoderLayer(self.tc, l)
++
++    def layer_kwargs(self, B: int, S: int) -> dict:
++        key = (B, S)
++        if key not in self._kw:
++            pos = torch.arange(S, device=self.dev).view(1, -1).expand(B, -1)
++            kw_by_type: dict[str, dict] = {"conv": {}}
++            if "full_attention" in self.rotary.layer_types:
++                kw_by_type["full_attention"] = dict(
++                    position_embeddings=self.rotary(pos, "full_attention", self.dtype),
++                    attention_mask=None,
++                )
++            if "sliding_attention" in self.rotary.layer_types:
++                win = int(getattr(self.tc, "sliding_window", 256) or 256)
++                idx = torch.arange(S, device=self.dev)
++                diff = idx[:, None] - idx[None, :]
++                allow_slide = (diff >= 0) & (diff < win)
++                slide_mask = torch.zeros((1, 1, S, S), dtype=self.dtype, device=self.dev).masked_fill(
++                    ~allow_slide[None, None], float("-inf")
++                )
++                kw_by_type["sliding_attention"] = dict(
++                    position_embeddings=self.rotary(pos, "sliding_attention", self.dtype),
++                    attention_mask=slide_mask,
++                )
++            self._kw = {key: kw_by_type}
++        return self._kw[key]
+diff --git i/fitq/convert/families/nanbeige_loop.py w/fitq/convert/families/nanbeige_loop.py
+new file mode 100644
+index 0000000..7919bc2
+--- /dev/null
++++ w/fitq/convert/families/nanbeige_loop.py
+@@ -0,0 +1,130 @@
++# SPDX-License-Identifier: Apache-2.0
++# Copyright 2026 Morrowmake
++"""Looped Nanbeige decoder family (Nanbeige4.3-3B / Nanbeige4.2-3B, ``model_type == "nanbeige"``).
++
++Architecture:
++  * Standard Llama-compatible decoder stack (RMSNorm + GQA with explicit ``head_dim`` + RoPE +
++    SwiGLU MLP), so layers instantiate cleanly via ``transformers.models.llama.modeling_llama``
++    without requiring ``trust_remote_code=True``.
++  * The entire ``0..num_hidden_layers-1`` stack runs ``num_loops`` times sequentially
++    (``num_loops = len(loop_loss_weights) + 1`` when ``loop_loss_weights`` is non-empty, else
++    ``config.num_loops``, defaulting to ``1``).
++  * When ``skip_loop_final_norm`` is ``False`` (default in Nanbeige4.3-3B), ``model.norm`` is
++    applied after *every* loop pass. Because FITQ always calls ``arch.final(x)`` (``self.norm``)
++    after the last schedule application, ``run_layer`` applies ``self.norm`` at the end of loop
++    passes ``0 .. num_loops - 2`` and leaves the final pass's norm to ``arch.final``.
++  * Hidden states carry directly between consecutive applications with width ``W == D``
++    (no cross-pass KV carry).
++"""
++from __future__ import annotations
++
++import json
++from typing import Any
++
++import torch
++import torch.nn as nn
++
++from fitq.convert.families.decoder import DecoderArch
++from fitq.convert.families.registry import register_family
++
++_LLAMA_CONFIG_KEYS = (
++    "vocab_size",
++    "hidden_size",
++    "intermediate_size",
++    "num_hidden_layers",
++    "num_attention_heads",
++    "num_key_value_heads",
++    "head_dim",
++    "hidden_act",
++    "max_position_embeddings",
++    "initializer_range",
++    "rms_norm_eps",
++    "tie_word_embeddings",
++    "rope_theta",
++    "rope_scaling",
++    "rope_parameters",
++    "attention_bias",
++    "attention_dropout",
++    "mlp_bias",
++    "bos_token_id",
++    "eos_token_id",
++    "pad_token_id",
++)
++
++
++@register_family("nanbeige_loop")
++class NanbeigeLoopArch(DecoderArch):
++    """Full-stack looped Nanbeige transformer (``model_type == "nanbeige"``)."""
++
++    CODE_PATH = "nanbeige_loop"
++
++    def _load_config(self) -> tuple[Any, str, Any]:
++        from transformers.models.llama.configuration_llama import LlamaConfig
++
++        raw = json.loads((self.path / "config.json").read_text(encoding="utf-8"))
++        mt = str(raw.get("model_type", "nanbeige"))
++        kwargs: dict[str, Any] = {k: raw[k] for k in _LLAMA_CONFIG_KEYS if k in raw and raw[k] is not None}
++        if "head_dim" not in kwargs and "hidden_size" in kwargs and "num_attention_heads" in kwargs:
++            kwargs["head_dim"] = int(kwargs["hidden_size"]) // int(kwargs["num_attention_heads"])
++        kwargs["use_cache"] = False
++        cfg = LlamaConfig(**kwargs)
++        cfg.num_loops = int(raw.get("num_loops", 1) or 1)
++        cfg.loop_loss_weights = list(raw.get("loop_loss_weights") or [])
++        cfg.skip_loop_final_norm = bool(raw.get("skip_loop_final_norm", False))
++        return cfg, mt, cfg
++
++    def _init_carry(self) -> None:
++        loop_weights = getattr(self.tc, "loop_loss_weights", None) or ()
++        num_loops = (len(loop_weights) + 1) if loop_weights else int(getattr(self.tc, "num_loops", 1) or 1)
++        if num_loops < 1:
++            raise ValueError(f"nanbeige_loop: invalid num_loops={num_loops}")
++        self._num_loops = num_loops
++        self._skip_loop_final_norm = bool(getattr(self.tc, "skip_loop_final_norm", False))
++        self._schedule: list[tuple[int, int]] = [
++            (l, c) for c in range(self._num_loops) for l in range(self.n_layers)
++        ]
++
++    @property
++    def schedule(self) -> list[tuple[int, int]]:
++        return self._schedule
++
++    def identity(self) -> dict[str, Any]:
++        d = super().identity()
++        d.update(
++            schedule=[list(a) for a in self._schedule],
++            num_loops=self._num_loops,
++            skip_loop_final_norm=self._skip_loop_final_norm,
++        )
++        return d
++
++    def app_of(self, l: int, app: int | None) -> int:
++        hits = [a for a, (m, _) in enumerate(self._schedule) if m == l]
++        if app is None and len(hits) == 1:
++            return hits[0]
++        if app not in hits:
++            raise ValueError(f"layer {l} runs as applications {hits}, not {app}")
++        return app
++
++    def history_refs(self, a: int) -> dict[str, list[int]]:
++        return {"carry": [int(a)]}
++
++    def history_pack(self, a: int, hist: dict[int, torch.Tensor]) -> torch.Tensor:
++        return hist[int(a)].to(self.dev)
++
++    def history_out(self, x: torch.Tensor) -> torch.Tensor:
++        return x
++
++    def run_layer(
++        self,
++        layer: nn.Module,
++        l: int,
++        x: torch.Tensor,
++        ids: torch.Tensor | None = None,
++        app: int | None = None,
++    ) -> torch.Tensor:
++        a = self.app_of(l, app)
++        cycle = self._schedule[a][1]
++        y = super().run_layer(layer, l, x.to(self.dev), ids=ids, app=app)
++        if not self._skip_loop_final_norm and l == self.n_layers - 1 and cycle < self._num_loops - 1:
++            y = self.norm(y)
++        return y
+diff --git i/fitq/convert/settings.py w/fitq/convert/settings.py
+index 8af1600..d6efb83 100644
+--- i/fitq/convert/settings.py
++++ w/fitq/convert/settings.py
+@@ -192,7 +192,13 @@ def compute_carry_spec(cfg: dict, st: "ModelSettings | None", n_layers: int) ->
+     le = _first(cs.get("loop_end_keys") or ("loop_layer_index_end", "core_end", "loop_end_layer"))
+     if ls is not None and (count := _first(cs.get("loop_count_keys") or ())) is not None:
+         le = int(ls) + int(count)
++    if ls is None and le is None and bool(cs.get("loop_all_layers")) and n_layers > 0:
++        ls, le = 0, int(n_layers)
+     passes = _first(cs.get("loop_passes_keys") or ("loop_num_passes", "num_passes", "num_loop_passes"))
++    if lw_keys := cs.get("loop_weights_keys"):
++        lw = _first(lw_keys)
++        if isinstance(lw, list) and lw:
++            passes = len(lw) + 1
+     block = _first(cs.get("attn_res_block_keys") or ("n_layers_per_attn_res_block",))
+ 
+     loop_passes: dict[int, int] = {}
+diff --git i/fitq/format/models/lfm3.json w/fitq/format/models/lfm3.json
+new file mode 100644
+index 0000000..10752c2
+--- /dev/null
++++ w/fitq/format/models/lfm3.json
+@@ -0,0 +1,248 @@
++{
++  "format": "fitq-model/1",
++  "name": "lfm3",
++  "describes": "LiquidAI LFM3 hybrid short-conv + sliding-window + full-attention dense text models (LiquidAI/LFM3-1.7B, Apache-2.0): Lfm3ForCausalLM (model_type lfm3, code path lfm3: 24 layers = 13 width-7 gated depthwise Lfm3ShortConv + 5 sliding-window 256 attention + 6 full attention with zero-tail partial_rotary_factor=0.5 RoPE, QK RMSNorm, per-head sigmoid output gate_proj, sandwich norms, SwiGLU feed_forward.{w1,w2,w3}, model.embedding_norm.weight final norm, tied embeddings, 256K context).",
++  "match": {
++    "model_type": [
++      "lfm3"
++    ]
++  },
++  "prefix": "model.",
++  "roles": [
++    {
++      "role": "attn",
++      "match": "{layer}self_attn\\.(q|k|v|o)_proj\\.weight$",
++      "kind": "packed"
++    },
++    {
++      "role": "linear_gate",
++      "match": "{layer}self_attn\\.gate_proj\\.weight$",
++      "kind": "exact"
++    },
++    {
++      "role": "linear_attn",
++      "match": "{layer}conv\\.(in|out)_proj\\.weight$",
++      "kind": "packed"
++    },
++    {
++      "role": "mlp",
++      "match": "{layer}feed_forward\\.w[123]\\.weight$",
++      "kind": "packed"
++    },
++    {
++      "role": "norms",
++      "match": "{layer}(operator_norm|post_operator_norm|ffn_norm|post_ffn_norm|self_attn\\.(q|k)_norm)\\.weight$",
++      "kind": "exact"
++    },
++    {
++      "role": "exact_misc",
++      "match": "{layer}conv\\.(conv\\.weight|conv\\.bias|in_proj\\.bias|out_proj\\.bias)$",
++      "kind": "exact"
++    },
++    {
++      "role": "norms",
++      "match": "{prefix}embedding_norm\\.weight$",
++      "kind": "exact"
++    },
++    {
++      "role": "embedding",
++      "match": "{prefix}embed_tokens\\.weight$",
++      "kind": "int8row"
++    },
++    {
++      "role": "head",
++      "match": "^lm_head\\.weight$",
++      "kind": "plain8"
++    }
++  ],
++  "linear_roles": {
++    "self_attn.q_proj": "attn",
++    "self_attn.k_proj": "attn",
++    "self_attn.v_proj": "attn",
++    "self_attn.o_proj": "attn",
++    "self_attn.gate_proj": "linear_gate",
++    "conv.in_proj": "linear_attn",
++    "conv.out_proj": "linear_attn",
++    "feed_forward.w1": "mlp",
++    "feed_forward.w2": "mlp",
++    "feed_forward.w3": "mlp"
++  },
++  "rounding": {
++    "onesided": [
++      "self_attn.v_proj"
++    ],
++    "shared_expert_inputs": []
++  },
++  "engine_groups": [
++    [
++      "self_attn.q_proj",
++      "self_attn.k_proj",
++      "self_attn.v_proj"
++    ],
++    [
++      "feed_forward.w1",
++      "feed_forward.w3"
++    ]
++  ],
++  "budget": {
++    "groups": {
++      "self_attn.q_proj": "attn_in",
++      "self_attn.k_proj": "attn_in",
++      "self_attn.v_proj": "attn_in",
++      "self_attn.o_proj": "attn_out",
++      "conv.in_proj": "conv_in",
++      "conv.out_proj": "conv_out",
++      "feed_forward.w1": "mlp_in",
++      "feed_forward.w3": "mlp_in",
++      "feed_forward.w2": "mlp_out"
++    },
++    "group_patterns": []
++  },
++  "architecture": {
++    "code_path": "lfm3",
++    "transformers_module": null,
++    "classes": {
++      "layer": "Lfm3DecoderLayer",
++      "norm": "Lfm3RMSNorm",
++      "rotary": "Lfm3RotaryEmbedding",
++      "inmemory_model": null
++    },
++    "text_config": null,
++    "layer_types": {
++      "full_attention": "create_causal_mask",
++      "sliding_attention": "create_sliding_window_causal_mask",
++      "conv": "create_recurrent_attention_mask"
++    },
++    "default_layer_type": "conv",
++    "moe": false,
++    "experts": {
++      "module": "feed_forward.experts",
++      "router": "feed_forward.gate",
++      "layout": "fused_gate_up"
++    },
++    "routers": {},
++    "embedding": "embed_tokens.weight",
++    "final_norm": "embedding_norm.weight",
++    "head": "lm_head.weight",
++    "drafting": null,
++    "no_grad_linears": [],
++    "inmemory": false
++  },
++  "config_keys": {
++    "layers": [
++      "num_hidden_layers"
++    ],
++    "hidden_size": [
++      "hidden_size"
++    ]
++  },
++  "chat_template": {
++    "file": "chat_template.jinja",
++    "prefix": "<|startoftext|>",
++    "turn_start": "<|im_start|>",
++    "turn_end": "<|im_end|>",
++    "roles": {
++      "system": "system",
++      "user": "user",
++      "assistant": "assistant",
++      "tool": "tool"
++    },
++    "think_start": "<think>",
++    "think_end": "</think>",
++    "tool_call": {
++      "syntax": "qwen_xml",
++      "start": "<tool_call>",
++      "end": "</tool_call>",
++      "tools_start": "<tools>",
++      "tools_end": "</tools>"
++    },
++    "stop": [
++      "<|im_end|>"
++    ],
++    "thinking_switch": "enable_thinking",
++    "effort_switch": null
++  },
++  "sampling": {
++    "thinking": {
++      "temperature": 0.1,
++      "top_p": 1.0,
++      "top_k": 50,
++      "presence_penalty": 0.0
++    },
++    "template_kwargs": {
++      "enable_thinking": true
++    },
++    "source": "LiquidAI/LFM3-1.7B generation_config.json (temperature 0.1, top_k 50, repetition_penalty 1.1; enable_thinking defaults to true in chat_template.jinja)"
++  },
++  "generation": {
++    "name": "LFM3",
++    "models": [
++      "LFM3-1.7B"
++    ],
++    "source": "LiquidAI/LFM3-1.7B"
++  },
++  "memory": {
++    "kv_bytes_per_token": "count('full_attention') * 2 * num_key_value_heads * head_dim * 2",
++    "kv_bytes_per_token_check": {
++      "bytes": 12288,
++      "source": "6 full_attention layers x 2 (K+V) x 4 KV heads x 128 head_dim x 2 bytes (BF16); 5 sliding_attention layers use fixed 256-token window and 13 conv layers use fixed 7-token conv cache."
++    },
++    "kv_caches": [
++      {
++        "name": "full_attention",
++        "layers": [2, 6, 10, 14, 18, 22],
++        "values_per_token": 1024,
++        "window": null,
++        "caches": 6,
++        "source": "2 * 4 KV heads * 128 head_dim across 6 full_attention layers"
++      },
++      {
++        "name": "sliding_attention",
++        "layers": [4, 8, 12, 16, 20],
++        "values_per_token": 1024,
++        "window": 256,
++        "caches": 5,
++        "source": "2 * 4 KV heads * 128 head_dim across 5 sliding_attention layers (window=256)"
++      }
++    ],
++    "kv_value_bytes": {
++      "bf16": 2.0,
++      "q8": 1.0625,
++      "int8": 1.0625,
++      "fp8": 1.0
++    },
++    "host_side": {
++      "contains": [],
++      "prefixes": []
++    },
++    "embedding_on_card": "int8row",
++    "cards": 1,
++    "card_gib": 24,
++    "card_after_load_gib": 23.0,
++    "reserve_gib": 1.0,
++    "load_overhead_gib": 0.5,
++    "scoring_cap_gib": 20.0,
++    "source": "LiquidAI/LFM3-1.7B config.json",
++    "kv_replicated": false,
++    "state_gib_per_seq": 0.0
++  },
++  "verified": false,
++  "tp_sharding": {
++    "col_sharded": [
++      ".o_proj",
++      ".out_proj",
++      ".w2"
++    ],
++    "row_sharded": [
++      ".q_proj",
++      ".k_proj",
++      ".v_proj",
++      ".in_proj",
++      ".w1",
++      ".w3"
++    ],
++    "replicated": [
++      "self_attn.gate_proj"
++    ]
++  }
++}
+diff --git i/fitq/format/models/nanbeige_loop.json w/fitq/format/models/nanbeige_loop.json
+new file mode 100644
+index 0000000..6d6c003
+--- /dev/null
++++ w/fitq/format/models/nanbeige_loop.json
+@@ -0,0 +1,217 @@
++{
++  "format": "fitq-model/1",
++  "name": "nanbeige_loop",
++  "describes": "Nanbeige4.3-3B / Nanbeige4.2-3B looped dense text models (Nanbeige/Nanbeige4.3-3B, rev 1839e48bbb22c1991b1b7ff53122a26d981fc82d, Apache-2.0): NanbeigeForCausalLM (model_type nanbeige, code path nanbeige_loop: 22 Llama-compatible decoder layers looped 2x with model.norm applied between loop passes when skip_loop_final_norm=false, hidden 3072, intermediate 10752, 48 Q / 8 KV heads, head_dim 128, vocab 166144, 512K context, rope_theta 120000000, untied head) with ChatML + <think> + XML tool-call template embedded in tokenizer_config.json",
++  "match": {
++    "model_type": [
++      "nanbeige"
++    ]
++  },
++  "prefix": "model.",
++  "roles": [
++    {
++      "role": "attn",
++      "match": "{layer}self_attn\\.(q|k|v|o)_proj\\.weight$",
++      "kind": "packed"
++    },
++    {
++      "role": "mlp",
++      "match": "{layer}mlp\\.(gate|up|down)_proj\\.weight$",
++      "kind": "packed"
++    },
++    {
++      "role": "norms",
++      "match": "{layer}(input_layernorm|post_attention_layernorm)\\.weight$",
++      "kind": "exact"
++    },
++    {
++      "role": "norms",
++      "match": "{prefix}norm\\.weight$",
++      "kind": "exact"
++    },
++    {
++      "role": "embedding",
++      "match": "{prefix}embed_tokens\\.weight$",
++      "kind": "int8row"
++    },
++    {
++      "role": "head",
++      "match": "^lm_head\\.weight$",
++      "kind": "plain8"
++    }
++  ],
++  "linear_roles": {
++    "self_attn.q_proj": "attn",
++    "self_attn.k_proj": "attn",
++    "self_attn.v_proj": "attn",
++    "self_attn.o_proj": "attn",
++    "mlp.gate_proj": "mlp",
++    "mlp.up_proj": "mlp",
++    "mlp.down_proj": "mlp"
++  },
++  "rounding": {
++    "onesided": [
++      "self_attn.v_proj"
++    ],
++    "shared_expert_inputs": []
++  },
++  "engine_groups": [
++    [
++      "self_attn.q_proj",
++      "self_attn.k_proj",
++      "self_attn.v_proj"
++    ],
++    [
++      "mlp.gate_proj",
++      "mlp.up_proj"
++    ]
++  ],
++  "budget": {
++    "groups": {
++      "self_attn.q_proj": "attn_in",
++      "self_attn.k_proj": "attn_in",
++      "self_attn.v_proj": "attn_in",
++      "self_attn.o_proj": "attn_out",
++      "mlp.gate_proj": "mlp_in",
++      "mlp.up_proj": "mlp_in",
++      "mlp.down_proj": "mlp_out"
++    },
++    "group_patterns": []
++  },
++  "architecture": {
++    "code_path": "nanbeige_loop",
++    "transformers_module": "transformers.models.llama.modeling_llama",
++    "classes": {
++      "layer": "LlamaDecoderLayer",
++      "norm": "LlamaRMSNorm",
++      "rotary": "LlamaRotaryEmbedding",
++      "inmemory_model": null
++    },
++    "text_config": null,
++    "layer_types": {
++      "full_attention": "create_causal_mask"
++    },
++    "default_layer_type": "full_attention",
++    "looped": true,
++    "carry_stream": {
++      "kind": "loop_full",
++      "loop_all_layers": true,
++      "loop_passes_keys": [
++        "num_loops"
++      ],
++      "loop_weights_keys": [
++        "loop_loss_weights"
++      ],
++      "default_carry_mult": 1
++    },
++    "moe": false,
++    "experts": {
++      "module": "mlp.experts",
++      "router": "mlp.gate",
++      "layout": null
++    },
++    "routers": {},
++    "embedding": "embed_tokens.weight",
++    "final_norm": "norm.weight",
++    "head": "lm_head.weight",
++    "drafting": null,
++    "no_grad_linears": [],
++    "inmemory": false
++  },
++  "config_keys": {
++    "layers": [
++      "num_hidden_layers"
++    ],
++    "hidden_size": [
++      "hidden_size"
++    ],
++    "num_experts": [
++      "num_experts"
++    ],
++    "experts_per_token": [
++      "num_experts_per_tok"
++    ],
++    "expert_width": [
++      "moe_intermediate_size"
++    ],
++    "drafting_layers": [
++      "mtp_num_hidden_layers"
++    ]
++  },
++  "chat_template": {
++    "file": "tokenizer_config.json",
++    "turn_start": "<|im_start|>",
++    "turn_end": "<|im_end|>",
++    "roles": {
++      "system": "system",
++      "user": "user",
++      "assistant": "assistant",
++      "tool": "tool"
++    },
++    "think_start": "<think>",
++    "think_end": "</think>",
++    "tool_call": {
++      "syntax": "qwen_xml",
++      "start": "<tool_call>",
++      "end": "</tool_call>",
++      "tools_start": "<tools>",
++      "tools_end": "</tools>"
++    },
++    "stop": [
++      "<|im_end|>",
++      "<|endoftext|>"
++    ],
++    "thinking_switch": "enable_thinking",
++    "effort_switch": null,
++    "preserve_thinking_switch": "preserve_thinking",
++    "note": "Chat template is embedded inside tokenizer_config.json (no standalone chat_template.jinja). Binary enable_thinking defaults true; preserve_thinking=true for agentic/tool/code workflows and false for general chat/QA; tool_call_format='xml' recommended (matches qwen_xml)."
++  },
++  "sampling": {
++    "thinking": {
++      "temperature": 1.0,
++      "top_p": 0.95,
++      "top_k": 0,
++      "presence_penalty": 0.0
++    },
++    "plain": {
++      "temperature": 0.6,
++      "top_p": 0.95,
++      "top_k": 20
++    },
++    "template_kwargs": {
++      "enable_thinking": true,
++      "preserve_thinking": true,
++      "tool_call_format": "xml"
++    },
++    "source": "Nanbeige/Nanbeige4.3-3B model card (README.md, rev 1839e48b): agentic/tool-use temperature 1.0, top_p 0.95, max_new_tokens 65536 (preserve_thinking=true, tool_call_format='xml'); reasoning/chat temperature 0.6, top_p 0.95, top_k 20.",
++    "think_max_new": 65536,
++    "think_max_len": 131072
++  },
++  "memory": {
++    "kv_bytes_per_token": "num_hidden_layers * get('num_loops', 1) * 2 * num_key_value_heads * head_dim * 2",
++    "kv_bytes_per_token_check": {
++      "bytes": 180224,
++      "source": "Nanbeige4.3-3B (22 layers x 2 loops = 44 KV caches x 2 x 8 KV heads x 128 head_dim x 2 B = 180,224 B/tok BF16 KV)."
++    },
++    "host_side": {
++      "contains": [],
++      "prefixes": []
++    },
++    "embedding_on_card": "int8row",
++    "cards": 1,
++    "card_gib": 24,
++    "card_after_load_gib": 22.5,
++    "reserve_gib": 1.0,
++    "load_overhead_gib": 0.8,
++    "scoring_cap_gib": 20.0,
++    "source": "Nanbeige4.3-3B (3B looped transformer, 22 physical x 2 loops = 44 virtual layers, 180,224 B/tok BF16 KV); fits easily on a single 24 GB L4/3090/4090 or 16 GB consumer card.",
++    "kv_replicated": false,
++    "state_gib_per_seq": 0.0
++  },
++  "verified": false,
++  "tp_sharding": {
++    "col_sharded": [],
++    "row_sharded": [],
++    "replicated": []
++  }
++}
+diff --git i/tests/test_lfm3.py w/tests/test_lfm3.py
+new file mode 100644
+index 0000000..e219c15
+--- /dev/null
++++ w/tests/test_lfm3.py
+@@ -0,0 +1,297 @@
++# SPDX-License-Identifier: Apache-2.0
++# Copyright 2026 Morrowmake
++"""Unit, parity, and end-to-end hout tests for the LiquidAI LFM3 family plugin."""
++from __future__ import annotations
++
++import json
++from pathlib import Path
++
++import pytest
++import torch
++import torch.nn.functional as F
++from safetensors.torch import save_file
++
++from fitq.convert.families import load_arch
++from fitq.convert.families.lfm3 import Lfm3Arch
++from fitq.convert.hout import build as hout_build
++from fitq.convert.settings import for_model
++
++
++_REAL_LFM3_LAYER_TYPES = [
++    "conv", "conv", "full_attention", "conv", "sliding_attention", "conv",
++    "full_attention", "conv", "sliding_attention", "conv", "full_attention", "conv",
++    "sliding_attention", "conv", "full_attention", "conv", "sliding_attention", "conv",
++    "full_attention", "conv", "sliding_attention", "conv", "full_attention", "conv",
++]
++
++
++def _make_tiny_lfm3_ckpt(
++    tmp_path: Path,
++    *,
++    sliding_window: int = 4,
++    use_sandwich_norm: bool = True,
++    tie_word_embeddings: bool = True,
++    seed: int = 13,
++) -> tuple[Path, dict, dict[str, torch.Tensor]]:
++    g = torch.Generator().manual_seed(seed)
++    d = 32
++    inter = 64
++    hq, hkv, hd = 4, 2, 8
++    vocab = 96
++    conv_k = 7
++    layer_types = ["conv", "sliding_attention", "full_attention", "conv"]
++
++    cfg = {
++        "architectures": ["Lfm3ForCausalLM"],
++        "model_type": "lfm3",
++        "hidden_size": d,
++        "intermediate_size": inter,
++        "num_hidden_layers": len(layer_types),
++        "num_attention_heads": hq,
++        "num_key_value_heads": hkv,
++        "head_dim": hd,
++        "vocab_size": vocab,
++        "max_position_embeddings": 128,
++        "norm_eps": 1e-5,
++        "conv_L_cache": conv_k,
++        "conv_bias": False,
++        "sliding_window": sliding_window,
++        "use_sandwich_norm": use_sandwich_norm,
++        "tie_word_embeddings": tie_word_embeddings,
++        "layer_types": layer_types,
++        "rope_parameters": {
++            "full_attention": {"partial_rotary_factor": 0.5, "rope_theta": 1000000.0, "rope_type": "default"},
++            "sliding_attention": {"rope_theta": 10000.0, "rope_type": "default"},
++        },
++        "dtype": "float32",
++    }
++
++    def randw(*shape, scale=0.08):
++        return torch.randn(shape, generator=g, dtype=torch.float32) * scale
++
++    def randnorm(size):
++        return 1.0 + torch.randn((size,), generator=g, dtype=torch.float32) * 0.1
++
++    weights: dict[str, torch.Tensor] = {
++        "model.embed_tokens.weight": randw(vocab, d, scale=0.2),
++        "model.embedding_norm.weight": randnorm(d),
++    }
++    if not tie_word_embeddings:
++        weights["lm_head.weight"] = randw(vocab, d, scale=0.2)
++
++    for i, lt in enumerate(layer_types):
++        p = f"model.layers.{i}."
++        weights[p + "operator_norm.weight"] = randnorm(d)
++        weights[p + "ffn_norm.weight"] = randnorm(d)
++        if use_sandwich_norm:
++            weights[p + "post_operator_norm.weight"] = randnorm(d)
++            weights[p + "post_ffn_norm.weight"] = randnorm(d)
++        weights[p + "feed_forward.w1.weight"] = randw(inter, d)
++        weights[p + "feed_forward.w2.weight"] = randw(d, inter)
++        weights[p + "feed_forward.w3.weight"] = randw(inter, d)
++        if lt == "conv":
++            weights[p + "conv.conv.weight"] = randw(d, 1, conv_k, scale=0.15)
++            weights[p + "conv.in_proj.weight"] = randw(3 * d, d)
++            weights[p + "conv.out_proj.weight"] = randw(d, d)
++        else:
++            weights[p + "self_attn.q_proj.weight"] = randw(hq * hd, d)
++            weights[p + "self_attn.k_proj.weight"] = randw(hkv * hd, d)
++            weights[p + "self_attn.v_proj.weight"] = randw(hkv * hd, d)
++            weights[p + "self_attn.o_proj.weight"] = randw(d, hq * hd)
++            weights[p + "self_attn.q_norm.weight"] = randnorm(hd)
++            weights[p + "self_attn.k_norm.weight"] = randnorm(hd)
++            weights[p + "self_attn.gate_proj.weight"] = randw(hq, d, scale=0.25)
++
++    ckpt_dir = tmp_path / f"lfm3_{seed}"
++    ckpt_dir.mkdir(parents=True, exist_ok=True)
++    (ckpt_dir / "config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
++    save_file(weights, str(ckpt_dir / "model.safetensors"))
++    return ckpt_dir, cfg, weights
++
++
++def _reference_lfm3_forward(cfg: dict, weights: dict[str, torch.Tensor], input_ids: torch.Tensor) -> torch.Tensor:
++    """Independent reference matching LiquidAI/LFM3-1.7B modeling_lfm3.py equations."""
++    B, S = input_ids.shape
++    d = cfg["hidden_size"]
++    hq, hkv, hd = cfg["num_attention_heads"], cfg["num_key_value_heads"], cfg["head_dim"]
++    eps = cfg["norm_eps"]
++    win = cfg["sliding_window"]
++    conv_k = cfg["conv_L_cache"]
++
++    def rms_norm(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
++        xf = x.float()
++        return (xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + eps)).to(x.dtype) * w
++
++    def rot_half(x: torch.Tensor) -> torch.Tensor:
++        return torch.cat((-x[..., x.shape[-1] // 2 :], x[..., : x.shape[-1] // 2]), dim=-1)
++
++    def rope_cos_sin(lt: str) -> tuple[torch.Tensor, torch.Tensor]:
++        rp = cfg["rope_parameters"][lt]
++        base = rp["rope_theta"]
++        partial = rp.get("partial_rotary_factor", 1.0)
++        angles = int(partial * hd) // 2
++        inv_freq = 1.0 / (base ** (torch.arange(0, 2 * angles, 2, dtype=torch.float32) / hd))
++        inv_freq = torch.cat((inv_freq, torch.zeros(hd // 2 - angles, dtype=torch.float32)))
++        pos = torch.arange(S, dtype=torch.float32).unsqueeze(0).expand(B, -1)
++        freqs = pos[..., None] * inv_freq
++        emb = torch.cat((freqs, freqs), dim=-1)
++        return emb.cos(), emb.sin()
++
++    h = F.embedding(input_ids, weights["model.embed_tokens.weight"])
++    for i, lt in enumerate(cfg["layer_types"]):
++        p = f"model.layers.{i}."
++        res = h
++        hn = rms_norm(h, weights[p + "operator_norm.weight"])
++        if lt == "conv":
++            bcx = F.linear(hn, weights[p + "conv.in_proj.weight"]).transpose(-1, -2)
++            bg, cg, x = bcx.chunk(3, dim=-2)
++            bx = bg * x
++            cw = weights[p + "conv.conv.weight"]
++            co = F.conv1d(bx, cw, padding=conv_k - 1, groups=d)[..., :S]
++            y = (cg * co).transpose(-1, -2).contiguous()
++            out = F.linear(y, weights[p + "conv.out_proj.weight"])
++        else:
++            q = rms_norm(F.linear(hn, weights[p + "self_attn.q_proj.weight"]).view(B, S, hq, hd), weights[p + "self_attn.q_norm.weight"]).transpose(1, 2)
++            k = rms_norm(F.linear(hn, weights[p + "self_attn.k_proj.weight"]).view(B, S, hkv, hd), weights[p + "self_attn.k_norm.weight"]).transpose(1, 2)
++            v = F.linear(hn, weights[p + "self_attn.v_proj.weight"]).view(B, S, hkv, hd).transpose(1, 2)
++            cos, sin = rope_cos_sin(lt)
++            q = (q * cos.unsqueeze(1)) + (rot_half(q) * sin.unsqueeze(1))
++            k = (k * cos.unsqueeze(1)) + (rot_half(k) * sin.unsqueeze(1))
++            k = k.repeat_interleave(hq // hkv, dim=1)
++            v = v.repeat_interleave(hq // hkv, dim=1)
++            scores = torch.matmul(q, k.transpose(-2, -1)) * (hd ** -0.5)
++            idx = torch.arange(S)
++            diff = idx[:, None] - idx[None, :]
++            allow = (diff >= 0) if lt == "full_attention" else ((diff >= 0) & (diff < win))
++            scores = scores.masked_fill(~allow[None, None], float("-inf"))
++            attn = torch.matmul(F.softmax(scores, dim=-1), v).transpose(1, 2)
++            gate = torch.sigmoid(F.linear(hn, weights[p + "self_attn.gate_proj.weight"])).unsqueeze(-1)
++            out = F.linear((attn * gate).reshape(B, S, -1), weights[p + "self_attn.o_proj.weight"])
++        if cfg["use_sandwich_norm"]:
++            out = rms_norm(out, weights[p + "post_operator_norm.weight"])
++        h = res + out
++
++        fn = rms_norm(h, weights[p + "ffn_norm.weight"])
++        ff = F.linear(F.silu(F.linear(fn, weights[p + "feed_forward.w1.weight"])) * F.linear(fn, weights[p + "feed_forward.w3.weight"]), weights[p + "feed_forward.w2.weight"])
++        if cfg["use_sandwich_norm"]:
++            ff = rms_norm(ff, weights[p + "post_ffn_norm.weight"])
++        h = h + ff
++
++    h = rms_norm(h, weights["model.embedding_norm.weight"])
++    head_w = weights["model.embed_tokens.weight"] if cfg["tie_word_embeddings"] else weights["lm_head.weight"]
++    return F.linear(h, head_w)
++
++
++def test_lfm3_286_tensor_classification_and_kv_budget(tmp_path: Path):
++    cfg = {
++        "architectures": ["Lfm3ForCausalLM"],
++        "model_type": "lfm3",
++        "hidden_size": 2048,
++        "intermediate_size": 7680,
++        "num_hidden_layers": 24,
++        "num_attention_heads": 16,
++        "num_key_value_heads": 4,
++        "head_dim": 128,
++        "vocab_size": 128000,
++        "conv_L_cache": 7,
++        "conv_bias": False,
++        "sliding_window": 256,
++        "use_sandwich_norm": True,
++        "tie_word_embeddings": True,
++        "layer_types": _REAL_LFM3_LAYER_TYPES,
++    }
++    (tmp_path / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
++    st = for_model(tmp_path)
++    assert st.name == "lfm3"
++    assert st.arch["code_path"] == "lfm3"
++    assert st.final_norm_name == "model.embedding_norm.weight"
++    assert st.kv_bytes_per_token(cfg) == 12288
++
++    names = ["model.embed_tokens.weight", "model.embedding_norm.weight"]
++    for i, lt in enumerate(_REAL_LFM3_LAYER_TYPES):
++        p = f"model.layers.{i}."
++        names += [
++            p + "operator_norm.weight", p + "post_operator_norm.weight",
++            p + "ffn_norm.weight", p + "post_ffn_norm.weight",
++            p + "feed_forward.w1.weight", p + "feed_forward.w2.weight", p + "feed_forward.w3.weight",
++        ]
++        if lt == "conv":
++            names += [p + "conv.conv.weight", p + "conv.in_proj.weight", p + "conv.out_proj.weight"]
++        else:
++            names += [
++                p + "self_attn.q_proj.weight", p + "self_attn.k_proj.weight",
++                p + "self_attn.v_proj.weight", p + "self_attn.o_proj.weight",
++                p + "self_attn.gate_proj.weight", p + "self_attn.q_norm.weight", p + "self_attn.k_norm.weight",
++            ]
++    assert len(names) == 286
++    kinds = {n: st.classify(n) for n in names}
++    assert kinds["model.embed_tokens.weight"] == ("embedding", "int8row")
++    assert kinds["model.embedding_norm.weight"] == ("norms", "exact")
++    assert kinds["model.layers.0.conv.conv.weight"] == ("exact_misc", "exact")
++    assert kinds["model.layers.0.conv.in_proj.weight"] == ("linear_attn", "packed")
++    assert kinds["model.layers.2.self_attn.gate_proj.weight"] == ("linear_gate", "exact")
++    assert kinds["model.layers.2.self_attn.q_proj.weight"] == ("attn", "packed")
++    packed_count = sum(1 for _, k in kinds.values() if k == "packed")
++    # 13 conv layers * (2 conv + 3 mlp) + 11 attn layers * (4 attn + 3 mlp) = 65 + 77 = 142
++    assert packed_count == 142
++
++
++def test_lfm3_forward_parity_and_planted_fault_controls(tmp_path: Path):
++    ckpt_dir, cfg, weights = _make_tiny_lfm3_ckpt(tmp_path, sliding_window=4, use_sandwich_norm=True)
++    arch = load_arch(ckpt_dir, device="cpu", dtype=torch.float32)
++    assert isinstance(arch, Lfm3Arch)
++    assert arch.tied is True
++    assert arch.head_name == "model.embed_tokens.weight"
++
++    ids = torch.tensor([[1, 7, 15, 3, 42, 19, 8, 55, 12, 63]], dtype=torch.long)
++    ref_logits = _reference_lfm3_forward(cfg, weights, ids)
++
++    with torch.no_grad():
++        h = arch.embed(ids)
++        for l in range(arch.n_layers):
++            layer = arch.build_layer(l, arch.read_layer(l))
++            h = arch.run_layer(layer, l, h, ids=ids)
++        got_logits = arch.logits(arch.final(h), arch.head_weight()).float()
++
++    max_abs = (got_logits - ref_logits).abs().max().item()
++    assert max_abs < 1e-5, f"LFM3 parity mismatch: max_abs={max_abs}"
++
++    # Planted-fault control: mutating gate_proj breaks parity cleanly (verifying sigmoid gate is active).
++    bad_weights = dict(weights)
++    bad_weights["model.layers.2.self_attn.gate_proj.weight"] = torch.zeros_like(
++        weights["model.layers.2.self_attn.gate_proj.weight"]
++    )
++    bad_logits = _reference_lfm3_forward(cfg, bad_weights, ids)
++    assert (got_logits - bad_logits).abs().max().item() > 1e-3
++
++
++def test_lfm3_cpu_hout_build_end_to_end(tmp_path: Path):
++    from fitq.convert.hout import unpack_hout_record
++    from fitq.convert.hout_plan import ids_sha256
++
++    ckpt_dir, _, _ = _make_tiny_lfm3_ckpt(tmp_path, sliding_window=4, use_sandwich_norm=True, seed=29)
++    arch = load_arch(ckpt_dir, device="cpu", dtype=torch.float32)
++    cal = torch.randint(0, 96, (2, 10), dtype=torch.long)
++    hout_dir = tmp_path / "hout"
++    hout_build(
++        arch,
++        cal,
++        hout_dir,
++        seed=0,
++        text={"text_id": "synthetic-lfm3", "ids_sha256": ids_sha256(cal), "rows": int(cal.shape[0])},
++        experts="off",
++        row_chunk=2,
++        keep_work=False,
++    )
++    for l, expected_keys in [
++        (0, {"conv.in_proj", "conv.out_proj", "feed_forward.w1", "feed_forward.w2", "feed_forward.w3"}),
++        (1, {"self_attn.q_proj", "self_attn.k_proj", "self_attn.o_proj", "feed_forward.w1", "feed_forward.w2", "feed_forward.w3"}),
++        (2, {"self_attn.q_proj", "self_attn.k_proj", "self_attn.o_proj", "feed_forward.w1", "feed_forward.w2", "feed_forward.w3"}),
++        (3, {"conv.in_proj", "conv.out_proj", "feed_forward.w1", "feed_forward.w2", "feed_forward.w3"}),
++    ]:
++        rec = unpack_hout_record(torch.load(hout_dir / f"layer{l:03d}.pt", map_location="cpu", weights_only=False))
++        mats = rec.get("dense", {})
++        assert set(mats.keys()) == expected_keys
++        for k, mat in mats.items():
++            assert torch.isfinite(mat).all(), f"layer {l} {k} non-finite H_out"
++            assert mat.abs().max().item() > 0.0, f"layer {l} {k} zero H_out"
+diff --git i/tests/test_nanbeige_loop.py w/tests/test_nanbeige_loop.py
+new file mode 100644
+index 0000000..689bd35
+--- /dev/null
++++ w/tests/test_nanbeige_loop.py
+@@ -0,0 +1,360 @@
++# SPDX-License-Identifier: Apache-2.0
++# Copyright 2026 Morrowmake
++"""Tests for the ``nanbeige_loop`` model-family plugin (Nanbeige4.3-3B / Nanbeige4.2-3B).
++
++Covers:
++  1. 100% classification of all 201 Nanbeige4.3-3B tensors, unknown-tensor refusal,
++     ``compute_carry_spec`` (44 applications, carry_mult=1, loop_loss_weights override),
++     ``is_looped_architecture``, and ``kv_bytes_per_token`` (180,224 B/tok).
++  2. Bit-exact forward parity of ``NanbeigeLoopArch`` vs a reference ``NanbeigeForCausalLM``
++     implementation for both ``skip_loop_final_norm=False`` (Nanbeige4.3-3B default) and
++     ``skip_loop_final_norm=True``, with non-square ``num_attention_heads * head_dim != hidden_size``
++     plus a planted-fault check proving the inter-loop ``model.norm`` is load-bearing.
++  3. End-to-end looped ``hout.compute`` on CPU across all 4 applications (2 layers x 2 loops),
++     verifying non-zero finite accumulated Hessians across both loop passes.
++"""
++from __future__ import annotations
++
++import json
++import struct
++from pathlib import Path
++
++import numpy as np
++import pytest
++import torch
++import torch.nn.functional as F
++from safetensors.torch import save_file
++
++
++def _write_st_header_only(path: Path, tensors: dict[str, tuple[list[int], str]]) -> None:
++    hdr = {}
++    off = 0
++    dt_bytes = {"BF16": 2, "F16": 2, "F32": 4, "I32": 4, "U8": 1, "I8": 1}
++    for name, (shape, dtype) in tensors.items():
++        nbytes = int(np.prod(shape)) * dt_bytes[dtype]
++        hdr[name] = {"dtype": dtype, "shape": list(shape), "data_offsets": [off, off + nbytes]}
++        off += nbytes
++    hb = json.dumps(hdr).encode("utf-8")
++    with open(path, "wb") as f:
++        f.write(struct.pack("<Q", len(hb)))
++        f.write(hb)
++
++
++def _nanbeige43_3b_config() -> dict:
++    return {
++        "architectures": ["NanbeigeForCausalLM"],
++        "attention_bias": False,
++        "attention_dropout": 0.0,
++        "bos_token_id": 166100,
++        "eos_token_id": 166101,
++        "head_dim": 128,
++        "hidden_act": "silu",
++        "hidden_size": 3072,
++        "initializer_range": 0.02,
++        "intermediate_size": 10752,
++        "loop_loss_weights": [],
++        "max_position_embeddings": 524288,
++        "model_type": "nanbeige",
++        "num_attention_heads": 48,
++        "num_hidden_layers": 22,
++        "num_key_value_heads": 8,
++        "num_loops": 2,
++        "rms_norm_eps": 1e-05,
++        "rope_theta": 120000000,
++        "skip_loop_final_norm": False,
++        "tie_word_embeddings": False,
++        "torch_dtype": "bfloat16",
++        "use_cache": True,
++        "vocab_size": 166144,
++    }
++
++
++def _make_synthetic_nanbeige_dir(
++    out_dir: Path,
++    *,
++    num_layers: int = 2,
++    num_loops: int = 2,
++    skip_loop_final_norm: bool = False,
++    loop_loss_weights: list[float] | None = None,
++    seed: int = 17,
++) -> Path:
++    """Create a tiny valid ``nanbeige`` checkpoint with ``num_attention_heads * head_dim != hidden_size``."""
++    out_dir.mkdir(parents=True, exist_ok=True)
++    D, I, V = 64, 128, 96
++    n_heads, n_kv_heads, head_dim = 4, 2, 32  # 4 * 32 = 128 != 64 (matches 48 * 128 != 3072 ratio)
++    cfg = {
++        "architectures": ["NanbeigeForCausalLM"],
++        "attention_bias": False,
++        "attention_dropout": 0.0,
++        "bos_token_id": 1,
++        "eos_token_id": 2,
++        "head_dim": head_dim,
++        "hidden_act": "silu",
++        "hidden_size": D,
++        "initializer_range": 0.02,
++        "intermediate_size": I,
++        "loop_loss_weights": list(loop_loss_weights or []),
++        "max_position_embeddings": 1024,
++        "model_type": "nanbeige",
++        "num_attention_heads": n_heads,
++        "num_hidden_layers": num_layers,
++        "num_key_value_heads": n_kv_heads,
++        "num_loops": num_loops,
++        "rms_norm_eps": 1e-05,
++        "rope_theta": 120000000,
++        "skip_loop_final_norm": skip_loop_final_norm,
++        "tie_word_embeddings": False,
++        "torch_dtype": "bfloat16",
++        "use_cache": True,
++        "vocab_size": V,
++    }
++    (out_dir / "config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
++
++    g = torch.Generator().manual_seed(seed)
++
++    def _w(shape: tuple[int, ...], scale: float = 0.08) -> torch.Tensor:
++        return (torch.randn(shape, generator=g, dtype=torch.float32) * scale).to(torch.bfloat16)
++
++    def _norm(dim: int) -> torch.Tensor:
++        # Non-unit norm weights ensure omitting inter-loop self.norm produces an unmistakable delta.
++        return (1.0 + 0.35 * torch.randn((dim,), generator=g, dtype=torch.float32)).to(torch.bfloat16)
++
++    sd: dict[str, torch.Tensor] = {
++        "model.embed_tokens.weight": _w((V, D), scale=0.3),
++        "model.norm.weight": _norm(D),
++        "lm_head.weight": _w((V, D), scale=0.15),
++    }
++    q_dim = n_heads * head_dim
++    kv_dim = n_kv_heads * head_dim
++    for l in range(num_layers):
++        p = f"model.layers.{l}."
++        sd[p + "input_layernorm.weight"] = _norm(D)
++        sd[p + "post_attention_layernorm.weight"] = _norm(D)
++        sd[p + "self_attn.q_proj.weight"] = _w((q_dim, D))
++        sd[p + "self_attn.k_proj.weight"] = _w((kv_dim, D))
++        sd[p + "self_attn.v_proj.weight"] = _w((kv_dim, D))
++        sd[p + "self_attn.o_proj.weight"] = _w((D, q_dim))
++        sd[p + "mlp.gate_proj.weight"] = _w((I, D))
++        sd[p + "mlp.up_proj.weight"] = _w((I, D))
++        sd[p + "mlp.down_proj.weight"] = _w((D, I))
++
++    save_file(sd, str(out_dir / "model.safetensors"))
++    return out_dir
++
++
++def _reference_nanbeige_forward(
++    model_dir: Path,
++    ids: torch.Tensor,
++    *,
++    apply_inter_loop_norm: bool | None = None,
++) -> torch.Tensor:
++    """Reference forward matching ``modeling_nanbeige.py`` ``NanbeigeForCausalLM``."""
++    from safetensors.torch import load_file
++    from transformers.models.llama.configuration_llama import LlamaConfig
++    from transformers.models.llama.modeling_llama import LlamaDecoderLayer, LlamaRMSNorm, LlamaRotaryEmbedding
++
++    raw = json.loads((model_dir / "config.json").read_text(encoding="utf-8"))
++    sd = load_file(str(model_dir / "model.safetensors"))
++    cfg = LlamaConfig(
++        vocab_size=raw["vocab_size"],
++        hidden_size=raw["hidden_size"],
++        intermediate_size=raw["intermediate_size"],
++        num_hidden_layers=raw["num_hidden_layers"],
++        num_attention_heads=raw["num_attention_heads"],
++        num_key_value_heads=raw["num_key_value_heads"],
++        head_dim=raw["head_dim"],
++        hidden_act=raw["hidden_act"],
++        max_position_embeddings=raw["max_position_embeddings"],
++        rms_norm_eps=raw["rms_norm_eps"],
++        rope_theta=raw["rope_theta"],
++        attention_bias=raw["attention_bias"],
++        use_cache=False,
++    )
++    cfg._attn_implementation = "sdpa"
++    lw = raw.get("loop_loss_weights") or []
++    num_loops = (len(lw) + 1) if lw else int(raw.get("num_loops", 1))
++    skip_norm = bool(raw.get("skip_loop_final_norm", False))
++    if apply_inter_loop_norm is not None:
++        skip_norm = not apply_inter_loop_norm
++
++    layers = []
++    for l in range(raw["num_hidden_layers"]):
++        layer = LlamaDecoderLayer(cfg, l).to(torch.bfloat16).eval()
++        pref = f"model.layers.{l}."
++        layer.load_state_dict({k[len(pref):]: v for k, v in sd.items() if k.startswith(pref)}, strict=True)
++        layers.append(layer)
++
++    norm = LlamaRMSNorm(raw["hidden_size"], eps=raw["rms_norm_eps"]).to(torch.bfloat16).eval()
++    norm.weight.data.copy_(sd["model.norm.weight"])
++    rotary = LlamaRotaryEmbedding(cfg).eval()
++
++    x = F.embedding(ids, sd["model.embed_tokens.weight"])
++    B, T = ids.shape
++    pos = torch.arange(T, dtype=torch.long).unsqueeze(0).expand(B, -1)
++    pe = rotary(x, pos)
++    from transformers.masking_utils import create_causal_mask
++
++    mask = create_causal_mask(config=cfg, inputs_embeds=x, attention_mask=None, past_key_values=None, position_ids=pos)
++
++    with torch.no_grad():
++        for loop_idx in range(num_loops):
++            for layer in layers:
++                out = layer(x, attention_mask=mask, position_ids=pos, position_embeddings=pe)
++                x = out[0] if isinstance(out, tuple) else out
++            if not skip_norm:
++                x = norm(x)
++        if skip_norm:
++            x = norm(x)
++        logits = F.linear(x, sd["lm_head.weight"]).float()
++    return logits
++
++
++def test_nanbeige43_3b_classification_carry_and_kv(tmp_path: Path) -> None:
++    """All 201 real Nanbeige4.3-3B tensors classify cleanly, carry spec yields 44 apps, KV is 180,224 B/tok."""
++    from fitq.budget.fisher_stage import is_looped_architecture
++    from fitq.convert.settings import compute_carry_spec, for_config, for_model
++
++    cfg = _nanbeige43_3b_config()
++    (tmp_path / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
++
++    tensors: dict[str, tuple[list[int], str]] = {
++        "model.embed_tokens.weight": ([166144, 3072], "BF16"),
++        "model.norm.weight": ([3072], "BF16"),
++        "lm_head.weight": ([166144, 3072], "BF16"),
++    }
++    for l in range(22):
++        p = f"model.layers.{l}."
++        tensors[p + "input_layernorm.weight"] = ([3072], "BF16")
++        tensors[p + "post_attention_layernorm.weight"] = ([3072], "BF16")
++        tensors[p + "self_attn.q_proj.weight"] = ([6144, 3072], "BF16")
++        tensors[p + "self_attn.k_proj.weight"] = ([1024, 3072], "BF16")
++        tensors[p + "self_attn.v_proj.weight"] = ([1024, 3072], "BF16")
++        tensors[p + "self_attn.o_proj.weight"] = ([3072, 6144], "BF16")
++        tensors[p + "mlp.gate_proj.weight"] = ([10752, 3072], "BF16")
++        tensors[p + "mlp.up_proj.weight"] = ([10752, 3072], "BF16")
++        tensors[p + "mlp.down_proj.weight"] = ([3072, 10752], "BF16")
++    assert len(tensors) == 201
++    _write_st_header_only(tmp_path / "model.safetensors", tensors)
++
++    st = for_model(tmp_path)
++    assert st.name == "nanbeige_loop"
++    assert for_config(cfg).name == "nanbeige_loop"
++    assert st.kv_bytes_per_token(cfg) == 180224
++    assert st.kv_bytes_per_token(cfg) == st.memory["kv_bytes_per_token_check"]["bytes"]
++
++    counts: dict[str, int] = {}
++    for name in tensors:
++        role, kind = st.classify(name)
++        counts[role] = counts.get(role, 0) + 1
++    assert counts == {"embedding": 1, "head": 1, "norms": 45, "attn": 88, "mlp": 66}
++
++    with pytest.raises(Exception):
++        st.classify("model.layers.0.unexpected_proj.weight")
++
++    carry = compute_carry_spec(cfg, st, 22)
++    assert carry.loop_passes == {l: 2 for l in range(22)}
++    assert carry.n_apps == 44
++    assert carry.carry_mult == 1
++    assert carry.has_history is True
++    assert is_looped_architecture({"loop_passes": carry.loop_passes}, st=st) is True
++
++    # loop_loss_weights overrides num_loops as len(loop_loss_weights) + 1
++    cfg_w = dict(cfg, loop_loss_weights=[0.5, 0.5])
++    carry_w = compute_carry_spec(cfg_w, st, 22)
++    assert carry_w.loop_passes == {l: 3 for l in range(22)}
++    assert carry_w.n_apps == 66
++
++
++@pytest.mark.parametrize("skip_loop_final_norm", [False, True])
++def test_nanbeige_loop_arch_exact_forward_parity(tmp_path: Path, skip_loop_final_norm: bool) -> None:
++    """``NanbeigeLoopArch`` matches ``NanbeigeForCausalLM`` bit-for-bit across all loop passes."""
++    from fitq.convert.families import load_arch
++
++    model_dir = _make_synthetic_nanbeige_dir(
++        tmp_path / f"nb_skip_{int(skip_loop_final_norm)}",
++        num_layers=2,
++        num_loops=2,
++        skip_loop_final_norm=skip_loop_final_norm,
++    )
++    arch = load_arch(model_dir, "cpu")
++    assert arch.CODE_PATH == "nanbeige_loop"
++    assert arch.schedule == [(0, 0), (1, 0), (0, 1), (1, 1)]
++    assert arch.is_looped is True
++    assert arch.W == arch.D == 64
++
++    g = torch.Generator().manual_seed(99)
++    ids = torch.randint(0, 96, (2, 12), generator=g)
++
++    # Execute exactly the way FITQ's looped runners (hout / eval / capture) drive history hooks
++    with torch.no_grad():
++        hist: dict[int, torch.Tensor] = {0: arch.history_out(arch.embed(ids))}
++        for a, (l, _cycle) in enumerate(arch.schedule):
++            refs = arch.history_refs(a)
++            assert refs == {"carry": [a]}
++            x_in = arch.history_pack(a, hist)
++            layer = arch.build_layer(l, arch.read_layer(l))
++            y = arch.run_layer(layer, l, x_in, ids=ids, app=a)
++            hist[a + 1] = arch.history_out(y)
++        A = len(arch.schedule)
++        assert arch.history_refs(A) == {"carry": [A]}
++        x_final = arch.final(arch.history_pack(A, hist))
++        got_logits = arch.logits(x_final, arch.head_weight()).float()
++
++    ref_logits = _reference_nanbeige_forward(model_dir, ids)
++    max_abs = float((got_logits - ref_logits).abs().max().item())
++    assert max_abs == 0.0, f"expected exact parity, got max_abs={max_abs}"
++
++    if not skip_loop_final_norm:
++        # Planted-fault control: skipping the inter-loop norm must visibly diverge from Nanbeige4.3-3B
++        fault_logits = _reference_nanbeige_forward(model_dir, ids, apply_inter_loop_norm=False)
++        fault_delta = float((got_logits - fault_logits).abs().max().item())
++        assert fault_delta > 0.05, f"planted inter-loop norm omission should diverge, got {fault_delta}"
++
++
++def test_nanbeige_loop_hout_cpu_end_to_end(tmp_path: Path) -> None:
++    """``hout.build`` runs cleanly on CPU across all 4 applications of a 2-layer x 2-loop model."""
++    from fitq.convert.families import load_arch
++    from fitq.convert.hout import build as hout_build, unpack_hout_record
++    from fitq.convert.hout_plan import ids_sha256
++
++    model_dir = _make_synthetic_nanbeige_dir(
++        tmp_path / "nb_hout",
++        num_layers=2,
++        num_loops=2,
++        skip_loop_final_norm=False,
++    )
++    arch = load_arch(model_dir, "cpu")
++    g = torch.Generator().manual_seed(7)
++    ids = torch.randint(0, 96, (2, 16), generator=g, dtype=torch.int64)
++
++    out_dir = tmp_path / "hout_out"
++    hout_build(
++        arch,
++        ids,
++        out_dir,
++        seed=0,
++        text={"text_id": "synthetic-test", "ids_sha256": ids_sha256(ids), "rows": int(ids.shape[0])},
++        experts="off",
++        row_chunk=2,
++        keep_work=False,
++    )
++
++    # Both physical layers must have finite, non-zero accumulated H_out files for all 6 two-sided linears
++    # (self_attn.v_proj is declared onesided in nanbeige_loop.json so H_out intentionally skips it).
++    expected_linears = {
++        "self_attn.q_proj",
++        "self_attn.k_proj",
++        "self_attn.o_proj",
++        "mlp.gate_proj",
++        "mlp.up_proj",
++        "mlp.down_proj",
++    }
++    for l in range(2):
++        p = out_dir / f"layer{l:03d}.pt"
++        assert p.is_file(), f"missing hout file {p}"
++        rec = unpack_hout_record(torch.load(p, map_location="cpu", weights_only=False))
++        dense = rec.get("dense", {})
++        assert expected_linears.issubset(dense.keys()), f"layer {l} missing linears: {expected_linears - set(dense)}"
++        for name in expected_linears:
++            mat = dense[name]
++            assert torch.isfinite(mat).all() and mat.abs().sum().item() > 0, f"bad H_out for layer {l} {name}"

@@ -1,0 +1,164 @@
+{
+  "meta": {
+    "label": "nanbeige43_q4_k_m_off_t240_probe",
+    "timestamp_utc": "2026-12-19T23:43:40.484263+00:00",
+    "endpoint": "http://127.0.0.1:8080/v1",
+    "mode": "direct",
+    "request_model": "Nanbeige4.3-3B-Q4_K_M",
+    "served_model": "Nanbeige4.3-3B-Q4_K_M",
+    "thinking": "off",
+    "ctx_size": 16384,
+    "max_tokens": 2048,
+    "timeout_s": 240.0,
+    "system_prompt_source": "/home/crowbe/Development/harness-tuning/configs/harnesses/pi.yaml",
+    "cortheon_health": null
+  },
+  "summary": {
+    "tasks_total": 4,
+    "tasks_passed": 3,
+    "pass_rate_pct": 75.0,
+    "avg_tool_calls": 5,
+    "avg_tool_errors": 0,
+    "avg_turns": 3.75,
+    "avg_output_tokens": 612.8,
+    "avg_input_tokens": 1490.2,
+    "avg_cached_tokens": 4571.8,
+    "cache_hit_pct": 75.4,
+    "total_reasoning_tokens": 0,
+    "avg_wall_s": 240.05,
+    "median_wall_s": 240.05,
+    "total_wall_s": 960.2,
+    "hang_count": 4,
+    "hang_rate_pct": 100.0,
+    "rescued_tasks": 0,
+    "rescue_rate_pct": 0.0,
+    "total_rescues_triggered": 0,
+    "tool_totals": {
+      "read": 9,
+      "bash": 7,
+      "edit": 4
+    },
+    "by_category": {
+      "bugfix": {
+        "passed": 1,
+        "total": 2,
+        "pass_rate_pct": 50.0,
+        "avg_wall_s": 240.06
+      },
+      "debug": {
+        "passed": 1,
+        "total": 1,
+        "pass_rate_pct": 100.0,
+        "avg_wall_s": 240.04
+      },
+      "refactor": {
+        "passed": 1,
+        "total": 1,
+        "pass_rate_pct": 100.0,
+        "avg_wall_s": 240.05
+      }
+    }
+  },
+  "results": [
+    {
+      "task_id": "06_fix_json_merge",
+      "category": "bugfix",
+      "passed": true,
+      "verify_detail": "ok",
+      "wall_s": 240.075,
+      "timed_out": true,
+      "exit_code": -1,
+      "turns": 4,
+      "tool_calls": 5,
+      "tool_errors": 0,
+      "tool_breakdown": {
+        "read": 2,
+        "bash": 2,
+        "edit": 1
+      },
+      "input_tokens": 1710,
+      "cached_tokens": 5208,
+      "output_tokens": 605,
+      "reasoning_tokens": 0,
+      "stop_reason": "timeout",
+      "cortheon_rescues": 0,
+      "final_response_preview": "Now let me verify with the required test command, plus a few extra edge-case checks beyond the given tests (deep nesting, empty inputs, non-dict overrides).",
+      "stderr_tail": ""
+    },
+    {
+      "task_id": "08_fix_csv_totals",
+      "category": "bugfix",
+      "passed": false,
+      "verify_detail": "verify_cmd exited 1: m_by_category(raw), {'food': 0.3, 'travel': 13.35})\n                     ^^^^^^^^^^^^^^^^^^^^\n  File \"/tmp/pi_eval_08_fix_csv_totals_bkr3wc25/src/ledger.py\", line 4, in sum_by_category\n    cat, amt = line.split(',')\n    ^^^^^^^^\nValueError: not enough values to unpack (expected 2, got 1)\n\n----------------------------------------------------------------------\nRan 1 test in 0.001s\n\nFAILED (errors=1)",
+      "wall_s": 240.038,
+      "timed_out": true,
+      "exit_code": -1,
+      "turns": 4,
+      "tool_calls": 5,
+      "tool_errors": 0,
+      "tool_breakdown": {
+        "read": 2,
+        "bash": 3
+      },
+      "input_tokens": 1585,
+      "cached_tokens": 4768,
+      "output_tokens": 552,
+      "reasoning_tokens": 0,
+      "stop_reason": "timeout",
+      "cortheon_rescues": 0,
+      "final_response_preview": "The failure is clear. Let me analyze the issues:\n\n**Problems identified in `sum_by_category`:**\n1. **Blank/whitespace lines crash**: `splitlines()[1:]` includes blank and whitespace-only lines; unpacking fails (`ValueError`). Need to skip them after stripping.\n2. **Whitespace around fields**: `' foo",
+      "stderr_tail": ""
+    },
+    {
+      "task_id": "10_add_cli_flag",
+      "category": "refactor",
+      "passed": true,
+      "verify_detail": "ok",
+      "wall_s": 240.053,
+      "timed_out": true,
+      "exit_code": -1,
+      "turns": 4,
+      "tool_calls": 6,
+      "tool_errors": 0,
+      "tool_breakdown": {
+        "read": 3,
+        "edit": 2,
+        "bash": 1
+      },
+      "input_tokens": 1409,
+      "cached_tokens": 5035,
+      "output_tokens": 570,
+      "reasoning_tokens": 0,
+      "stop_reason": "timeout",
+      "cortheon_rescues": 0,
+      "final_response_preview": "Now let me verify the changes and run the required test suite:",
+      "stderr_tail": ""
+    },
+    {
+      "task_id": "17_fix_interval_merger",
+      "category": "debug",
+      "passed": true,
+      "verify_detail": "ok",
+      "wall_s": 240.038,
+      "timed_out": true,
+      "exit_code": -1,
+      "turns": 3,
+      "tool_calls": 4,
+      "tool_errors": 0,
+      "tool_breakdown": {
+        "read": 2,
+        "edit": 1,
+        "bash": 1
+      },
+      "input_tokens": 1257,
+      "cached_tokens": 3276,
+      "output_tokens": 724,
+      "reasoning_tokens": 0,
+      "stop_reason": "timeout",
+      "cortheon_rescues": 0,
+      "final_response_preview": "Now let me run the verification suite as requested:",
+      "stderr_tail": ""
+    }
+  ],
+  "gbench": null
+}

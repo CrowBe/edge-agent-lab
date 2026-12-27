@@ -8,7 +8,8 @@ set -euo pipefail
 #
 # Options / Env vars:
 #   --model, -m <preset|path>   q4 | qad-q4_0 | q8 | q8_0 | q4_k_m | dus-q4 | dus-q8
-#                               | minicpm5-q4_0 | minicpm5-q4_k_m | minicpm5-q8_0 | /path/to.gguf
+#                               | minicpm5-q4_0 | minicpm5-q4_k_m | minicpm5-q8_0
+#                               | nanbeige-q4_k_m | nanbeige-q6_k | nanbeige-q8_0 | /path/to.gguf
 #                               (default: MODEL=qad-q4_0 -> models/LFM3-1.7B-QAD-Q4_0.gguf)
 #   --thinking <off|on|concise> Thinking mode toggle (default: THINKING=off)
 #   --reasoning-budget <N>      Override token budget for thinking (0=off, -1=unrestricted, N>0=cap)
@@ -149,6 +150,12 @@ resolve_model() {
       echo "${MODELS_DIR}/MiniCPM5-15B-A2.5B-Q4_K_M.gguf" ;;
     minicpm5-q8|minicpm5-q8_0|mcpm5-q8)
       echo "${MODELS_DIR}/MiniCPM5-15B-A2.5B-Q8_0.gguf" ;;
+    nanbeige-q4|nanbeige-q4_k_m|nanbeige-q4km|nb43-q4_k_m|nb43-q4km)
+      echo "${MODELS_DIR}/Nanbeige4.3-3B-Q4_K_M.gguf" ;;
+    nanbeige-q6|nanbeige-q6_k|nanbeige-q6k|nb43-q6_k|nb43-q6k)
+      echo "${MODELS_DIR}/Nanbeige4.3-3B-Q6_K.gguf" ;;
+    nanbeige-q8|nanbeige-q8_0|nb43-q8|nb43-q8_0)
+      echo "${MODELS_DIR}/Nanbeige4.3-3B-Q8_0.gguf" ;;
     *)
       echo "ERROR: Unknown model preset or missing file: ${spec}" >&2
       exit 1 ;;
