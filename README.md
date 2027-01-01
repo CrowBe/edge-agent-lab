@@ -1,3 +1,5 @@
+> **Moved:** This repository has been consolidated into **[CrowBe/applied-ai](https://github.com/CrowBe/applied-ai)** (`experiments/edge-agent-lab/`, `evals/daytona/`, and `results/edge-agent-lab/`). Live benchmarks: [evals.smartlikeacrow.com](https://evals.smartlikeacrow.com).
+
 # Edge Agent Lab
 
 Workbench for building, benchmarking, and tuning ultra-low-latency local agentic coding stacks on edge hardware (starting with Metabox Edge NL57AU-i7 / Intel Core i7-1355U / 96EU Iris Xe / 32GB DDR4-3200 / Omarchy Linux).
