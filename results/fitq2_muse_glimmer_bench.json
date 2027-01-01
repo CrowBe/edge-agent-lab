@@ -1,0 +1,152 @@
+{
+  "date": "2027-01-01",
+  "hardware": "Apple M1 Max (10-core CPU, 32-core Metal 4 GPU, 64 GiB Unified Memory, macOS 27.2.1)",
+  "engine": {
+    "name": "Kith-Precision-Services/annul (annul_muse_serve)",
+    "commit": "1d7f4516c30c71e5837c6db2848ebeaa76679b01",
+    "backend": "catalyst-metal",
+    "self_test": "pass",
+    "engine_test": "fail (TreeNucleusFilter k_muse_dflash2_build_tree parity)"
+  },
+  "checkpoints": {
+    "base_401": "nbKPS/Muse-Glimmer-1.5-30B-FITQ2-GGUF/Muse-Glimmer-1.5-30B-FITQ2-4.01bpw.gguf",
+    "base_307": "nbKPS/Muse-Glimmer-1.5-30B-FITQ2-GGUF/Muse-Glimmer-1.5-30B-FITQ2-3.07bpw.gguf",
+    "dflash2_312": "nbKPS/Muse-Glimmer-1.5-30B-DFlash2-FITQ2-GGUF/Muse-Glimmer-1.5-30B-DFlash2-FITQ2-3.12bpw.gguf"
+  },
+  "throughput_matrix": [
+    {
+      "config": "baseline_llama_q4k_dflash2_lora06",
+      "engine": "llama-server (927f2a29)",
+      "rss_gib": 27.2,
+      "probe1_decode_tps": 27.26,
+      "probe2_prefill_tps": 110.75,
+      "probe2_decode_tps": 17.73,
+      "tool_calling": true,
+      "dflash2": true,
+      "lora_format": "gguf"
+    },
+    {
+      "config": "A_fitq2_401_standalone",
+      "engine": "annul_muse_serve",
+      "rss_gib": 14.05,
+      "rss_post_gib": 14.37,
+      "probe1_decode_tps": 12.1,
+      "probe2_prefill_tps": 111.7,
+      "probe2_decode_tps": 11.9,
+      "bench_pp2048_tps": 116.85,
+      "bench_pp32k_tps": 102.26,
+      "bench_tg64_b1_tps": 11.92,
+      "bench_tg32_b32_agg_tps": 80.9,
+      "tool_calling": true,
+      "dflash2": false,
+      "lora_format": null
+    },
+    {
+      "config": "B_fitq2_401_dflash2_tree_auto",
+      "engine": "annul_muse_serve",
+      "rss_gib": 15.4,
+      "rss_post_gib": 15.89,
+      "probe1_decode_tps": 11.9,
+      "probe2_prefill_tps": 108.7,
+      "probe2_decode_tps": 9.8,
+      "tool_calling": true,
+      "dflash2": true,
+      "lora_format": null
+    },
+    {
+      "config": "B_fitq2_401_dflash2_linear",
+      "engine": "annul_muse_serve",
+      "rss_gib": 15.4,
+      "rss_post_gib": 15.89,
+      "probe1_decode_tps": 16.1,
+      "probe2_prefill_tps": 110.1,
+      "probe2_decode_tps": 14.0,
+      "dflash2_accept_probe": 0.1805,
+      "tool_calling": true,
+      "dflash2": true,
+      "lora_format": null
+    },
+    {
+      "config": "C_fitq2_307_dflash2_linear",
+      "engine": "annul_muse_serve",
+      "rss_gib": 12.34,
+      "rss_post_gib": 12.82,
+      "probe1_decode_tps": 15.4,
+      "probe2_prefill_tps": 110.8,
+      "probe2_decode_tps": 17.4,
+      "dflash2_accept_probe": 0.1865,
+      "tool_calling": null,
+      "dflash2": true,
+      "lora_format": null
+    },
+    {
+      "config": "D1_fitq2_401_lora06",
+      "engine": "annul_muse_serve",
+      "rss_gib": 15.22,
+      "rss_post_gib": 15.54,
+      "probe1_decode_tps": 9.8,
+      "probe2_prefill_tps": 91.7,
+      "probe2_decode_tps": 9.6,
+      "dflash2": false,
+      "lora_format": "peft_safetensors",
+      "lora_sites": 416
+    },
+    {
+      "config": "D2_fitq2_401_lora06_dflash2_linear",
+      "engine": "annul_muse_serve",
+      "rss_gib": 16.57,
+      "rss_post_gib": 17.06,
+      "probe1_decode_tps": 16.7,
+      "probe2_prefill_tps": 89.3,
+      "probe2_decode_tps": 10.9,
+      "dflash2_accept_probe": 0.2159,
+      "dflash2": true,
+      "lora_format": "peft_safetensors",
+      "lora_sites": 416
+    }
+  ],
+  "pi_codemode_eval": {
+    "q4k_base_high": {
+      "passed": 13,
+      "total": 14,
+      "passed_180s": 13,
+      "median_wall_s": 84.13,
+      "median_output_tokens": 1196.5,
+      "median_turns": 6.0,
+      "sandbox_errors": 1
+    },
+    "fitq2_401_dflash2_high": {
+      "passed": 14,
+      "total": 14,
+      "passed_180s": 9,
+      "median_wall_s": 156.43,
+      "median_output_tokens": 1233.0,
+      "median_turns": 7.0,
+      "sandbox_errors": 3,
+      "dflash2_proposed": 3741,
+      "dflash2_accepted": 855,
+      "dflash2_accept_rate": 0.2285
+    },
+    "q4k_base_low": {
+      "passed": 14,
+      "total": 14,
+      "passed_180s": 14,
+      "median_wall_s": 60.52,
+      "median_output_tokens": 795.0,
+      "median_turns": 4.5,
+      "sandbox_errors": 2
+    },
+    "fitq2_401_dflash2_low": {
+      "passed": 14,
+      "total": 14,
+      "passed_180s": 12,
+      "median_wall_s": 113.69,
+      "median_output_tokens": 947.0,
+      "median_turns": 6.0,
+      "sandbox_errors": 2,
+      "dflash2_proposed": 3777,
+      "dflash2_accepted": 1015,
+      "dflash2_accept_rate": 0.2687
+    }
+  }
+}
